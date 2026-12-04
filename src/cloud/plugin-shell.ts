@@ -18,7 +18,16 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { ShellExecRequest, ShellExecSpec, ShellExecution } from '@deepseek-ai/dsh-shell'
 import { ShellExecutor } from '@deepseek-ai/dsh-shell'
+import { SessionId } from '@deepseek-ai/dsh-session/types'
+import type {} from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-user-approval'
 import z from '@deepseek-ai/schemastery'
+import { AuditJournal } from './audit-journal.ts'
+import {
+  decideExecutionAuthorization,
+  ExecutionAuthorizationError,
+  redactExecutionCommand,
+} from './execution-policy.ts'
 import type { RemoteHub } from './hub.ts'
 import { RemoteShellExecutor } from './shell-remote.ts'
 
@@ -30,6 +39,8 @@ export const Config: ReturnType<typeof z.object> = z.object({
   maxTimeoutMs: z.number().default(600_000).description('超时上限，毫秒。'),
   maxOutputBytes: z.number().default(65_536).description('标准输出采集上限，字节。'),
   graceMs: z.number().default(3_000).description('SIGTERM 到 SIGKILL 的宽限期，毫秒。'),
+  auditDirectory: z.string().default('').description('远程执行 JSONL 审计目录；留空时只写宿主服务日志。'),
+  auditRetentionDays: z.number().default(30).description('本机 JSONL 审计保留天数，范围 1 到 3650。'),
 })
 
 export type ConfigType = {
@@ -40,11 +51,13 @@ export type ConfigType = {
   maxTimeoutMs: number
   maxOutputBytes: number
   graceMs: number
+  auditDirectory: string
+  auditRetentionDays: number
 }
 
 export const name = 'dsh-remote-exec-shell'
 /** 依赖连接服务；缺少时本条目保持 pending 而不是自行监听端口。 */
-export const inject: string[] = ['remoteExecHub']
+export const inject: string[] = ['remoteExecHub', 'agents', 'approval']
 
 /**
  * Cordis 插件入口。
@@ -58,6 +71,41 @@ export function apply(ctx: Context, config: ConfigType): void {
   const service = (ctx as unknown as { remoteExecHub?: { hub?: RemoteHub } }).remoteExecHub
   const hub = service?.hub
   if (hub === undefined) throw new Error('dsh-remote-exec: 缺少 remoteExecHub，请先加载 dsh-remote-exec/hub')
+  const remoteHub = hub
+  const auditJournal = new AuditJournal(config.auditDirectory, config.auditRetentionDays)
+  remoteHub.setEnvironmentApprovalProvider(async (request, mode, revision) => {
+    if (request.sessionId === undefined) return undefined
+    const agent = ctx.agents.get(SessionId(request.sessionId))
+    if (agent === undefined) return undefined
+    if (mode === 'delegate') {
+      try {
+        const presets = ctx.get('permissionPresets') as { current(session: object): string } | undefined
+        if (presets?.current(agent.session) === 'auto') return {
+          version: 1, revision, decision: 'allowed-once', policy: 'delegate',
+          reference: `DSH Auto Review: ${request.provider}/${request.capability}/${request.operation}`,
+        }
+      } catch (error) {
+        ctx.logger?.debug?.('dsh-remote-exec: DSH Auto Review is unavailable; escalating to user approval', String(error))
+      }
+    }
+    let outcome: Awaited<ReturnType<typeof ctx.approval.request>>
+    try {
+      outcome = await ctx.approval.request({
+        agent,
+        toolName: 'environment.invoke',
+        reason: `Remote capability operation requires ${mode} approval.\nDevice: ${request.deviceId}\nTask: ${request.taskId}\nStep: ${request.stepId}\nCapability: ${request.provider}/${request.capability}\nOperation: ${request.operation}`,
+        ...request.signal === undefined ? {} : { signal: request.signal },
+      })
+    } catch (error) {
+      ctx.logger?.info?.('dsh-remote-exec: environment operation approval failed', error instanceof Error ? error.message : String(error))
+      return undefined
+    }
+    if (outcome !== 'allowed-once' || remoteHub.authorizationSnapshot().revision !== revision) return undefined
+    return {
+      version: 1, revision, decision: 'allowed-once', policy: mode,
+      reference: `user approval: ${request.provider}/${request.capability}/${request.operation}`,
+    }
+  })
 
   // Superagent already owns the canonical repository binding. Read it through
   // its optional SourceHost seam so a Superagent profile does not duplicate it.
@@ -71,17 +119,94 @@ export function apply(ctx: Context, config: ConfigType): void {
       return typeof repository === 'string' && repository !== '' ? repository : undefined
     } catch { return undefined }
   }
-  const remote = new RemoteShellExecutor(hub, config, repositoryFromOrchestrator)
+  const remote = new RemoteShellExecutor(remoteHub, {
+    cwd: config.cwd,
+    workspaceRepository: config.workspaceRepository,
+    requireWorkspaceContext: config.requireWorkspaceContext,
+    timeoutMs: config.timeoutMs,
+    maxTimeoutMs: config.maxTimeoutMs,
+    maxOutputBytes: config.maxOutputBytes,
+    graceMs: config.graceMs,
+    authorize: async (request) => {
+      const policy = remoteHub.authorizationSnapshot()
+      const decision = decideExecutionAuthorization(
+        request,
+        policy.grants,
+      )
+      if (decision.kind === 'denied') {
+        ctx.logger?.info?.('dsh-remote-exec: 执行策略拒绝', JSON.stringify({
+          deviceId: request.deviceId,
+          repository: request.repository,
+          ticket: request.ticket,
+          capabilities: request.capabilities,
+          mode: decision.mode,
+        }))
+        throw new ExecutionAuthorizationError(decision.reason === 'local-device-confirmation'
+          ? 'remote Shell execution requires explicit authorization on the execution device'
+          : 'remote Shell execution denied by the effective policy', decision.mode)
+      }
+      if (decision.kind === 'granted') return {
+        kind: 'grant', policy: decision.mode, reference: decision.grantId, revision: policy.revision,
+      }
+      if (request.sessionId === undefined) throw new ExecutionAuthorizationError('approval requires a live DSH session', decision.mode)
+      const agent = ctx.agents.get(SessionId(request.sessionId))
+      if (agent === undefined) throw new ExecutionAuthorizationError('approval requires the live Agent for this DSH session', decision.mode)
+      const session = agent.session
+      if (decision.mode === 'delegate') {
+        try {
+          const presets = ctx.get('permissionPresets') as { current(session: object): string } | undefined
+          if (presets?.current(session) === 'auto') return {
+            kind: 'allowed-once', policy: decision.mode, reference: 'DSH Auto Review', revision: policy.revision,
+          }
+        } catch (error) {
+          ctx.logger?.debug?.('dsh-remote-exec: DSH Auto Review is unavailable; escalating to user approval', String(error))
+        }
+      }
+      const redactedCommand = redactExecutionCommand(request.command)
+      const command = redactedCommand.length > 4_000 ? `${redactedCommand.slice(0, 4_000)}…` : redactedCommand
+      const scope = request.repository === undefined
+        ? `directory ${request.workdir.split(/[\\/]/).filter(Boolean).at(-1) ?? '.'}`
+        : `${request.repository}${request.ticket === undefined ? '' : ` (Ticket ${request.ticket})`}`
+      let outcome: Awaited<ReturnType<typeof ctx.approval.request>>
+      try {
+        outcome = await ctx.approval.request({
+          agent,
+          toolName: 'bash',
+          reason: `Remote execution on device ${request.deviceId} requires ${decision.mode} approval.\nScope: ${scope}\nCapabilities: ${request.capabilities.join(', ')}\nCommand:\n${command}`,
+          ...request.signal === undefined ? {} : { signal: request.signal },
+        })
+      } catch (error) {
+        throw new ExecutionAuthorizationError(error instanceof Error ? error.message : String(error), decision.mode)
+      }
+      if (outcome === 'allowed-once' && remoteHub.authorizationSnapshot().revision !== policy.revision) {
+        throw new ExecutionAuthorizationError('execution policy changed while approval was pending; retry under the current policy', decision.mode)
+      }
+      ctx.logger?.info?.('dsh-remote-exec: 执行审批结果', JSON.stringify({
+        deviceId: request.deviceId,
+        repository: request.repository,
+        ticket: request.ticket,
+        capabilities: request.capabilities,
+        mode: decision.mode,
+        outcome,
+      }))
+      if (outcome !== 'allowed-once') throw new ExecutionAuthorizationError(`remote Shell execution approval ${outcome}`, decision.mode)
+      return {
+        kind: 'allowed-once', policy: decision.mode,
+        reference: `user approval: ${decision.mode}`, revision: policy.revision,
+      }
+    },
+    audit: entry => {
+      const safeEntry = entry.reference === undefined
+        ? entry
+        : { ...entry, reference: redactExecutionCommand(entry.reference) }
+      auditJournal.append(safeEntry)
+      ctx.logger?.info?.('dsh-remote-exec: execution audit', JSON.stringify(safeEntry))
+    },
+    auditFailure: error => { ctx.logger?.error?.('dsh-remote-exec: unable to persist execution outcome', error) },
+  }, repositoryFromOrchestrator)
 
   class RemoteShellService extends ShellExecutor {
-    /**
-     * 端侧 daemon 把执行限制在 `--work-root` 之下，与本地沙箱的
-     * `workspace-write` 语义相当，因此报告该模式。
-     *
-     * 注意：这一声明目前**不完整**——daemon 只做工作目录检查，没有文件系统
-     * 与网络隔离。真正的沙箱由 `execution-sandbox` 变更补齐，在那之前不应
-     * 把这个值当作安全保证。
-     */
+    /** Keep profile composition stable; execution still requires a bubblewrap-ready peer. */
     override get sandboxMode(): 'workspace-write' {
       return 'workspace-write'
     }

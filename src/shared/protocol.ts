@@ -7,8 +7,20 @@
  * 方向：端侧作为 client 主动连云端 server（NAT 友好）。
  */
 
+import type { EnvironmentSummary, OperationLimits } from './capabilities.ts'
+
 /** 协议版本；两端不一致时应拒绝握手而不是尽力兼容。 */
-export const PROTOCOL_VERSION = 1
+export const PROTOCOL_VERSION = 5
+
+/** Stable JSON-RPC codes for policy failures that must be returned as Shell results. */
+export const RpcErrorCodes = {
+  WorkspaceDenied: -32020,
+  SandboxUnavailable: -32021,
+  SandboxDenied: -32022,
+  PreparationFailed: -32023,
+  CapabilityDenied: -32024,
+  EnvironmentDenied: -32025,
+} as const
 
 /** 方法名常量，避免字符串拼写错误。 */
 export const Methods = {
@@ -16,6 +28,9 @@ export const Methods = {
   WorkspaceExec: 'workspaceExec',
   ShellStdin: 'shellStdin',
   Terminate: 'terminate',
+  EnvironmentInvoke: 'environmentInvoke',
+  CapabilityManifest: 'capabilityManifest',
+  EnvironmentCancel: 'environmentCancel',
 } as const
 
 export type MethodName = (typeof Methods)[keyof typeof Methods]
@@ -27,9 +42,19 @@ export const Events = {
   Output: 'output',
   Exit: 'exit',
   Error: 'error',
+  NetworkOpen: 'networkOpen',
+  NetworkReady: 'networkReady',
+  NetworkDenied: 'networkDenied',
+  NetworkClose: 'networkClose',
+  CapabilitiesUpdated: 'capabilitiesUpdated',
+  EnvironmentProgress: 'environmentProgress',
+  EnvironmentResult: 'environmentResult',
 } as const
 
 export type EventName = (typeof Events)[keyof typeof Events]
+
+/** JSON data accepted by typed provider operations; binary data uses a reference. */
+export type JsonValue = string | number | boolean | null | readonly JsonValue[] | { readonly [key: string]: JsonValue }
 
 /**
  * 一次 shellExec 请求。
@@ -52,8 +77,21 @@ export interface ShellExecParams {
     prHead?: string
   }
   env?: Record<string, string>
+  /** Capabilities approved by the cloud for this single request. */
+  capabilities: readonly string[]
+  /** Versioned cloud decision reference; daemon validates the shape and its local capability ceiling. */
+  authorization: ExecutionAuthorizationContext
   graceMs?: number
   stdin?: string
+}
+
+/** Cloud decision metadata sent with exactly one authorized Shell request. */
+export interface ExecutionAuthorizationContext {
+  version: 1
+  revision: number
+  decision: 'grant' | 'allowed-once'
+  policy: 'always' | 'delegate' | 'ask'
+  reference: string
 }
 
 /** 终止请求；`graceMs` 是 SIGTERM 到 SIGKILL 的宽限。 */
@@ -69,10 +107,77 @@ export interface TerminateParams {
  * 这是环境探测的最小形态：云端只问「你的根在哪」，不问「你有什么工具链」。
  */
 export interface ReadyParams {
-  hostname: string
+  protocolVersion: number
+  deviceId?: string
+  /** Shell is the legacy default; other roles never expose shell methods. */
+  hostRole?: 'shell' | 'typed' | 'mobile'
   platform: string
   pid: number
-  workRoot: string
+  workRoot?: string
+  sandbox?: SandboxReport
+  /** Versioned, size-bounded capability facts for routing. */
+  environment: EnvironmentSummary
+}
+
+/** Structured operation request; raw shell/MCP method strings are not accepted. */
+export interface EnvironmentInvokeParams {
+  invocationId: string
+  taskId: string
+  stepId: string
+  projectId?: string
+  provider: string
+  capability: string
+  capabilityVersion: string
+  operation: string
+  operationVersion: string
+  snapshotId: string
+  idempotencyKey: string
+  expiresAt: string
+  limits: OperationLimits
+  authorization: ExecutionAuthorizationContext
+  input: { readonly [key: string]: JsonValue }
+}
+
+/** Request a single capability manifest for a worker step. */
+export interface CapabilityManifestParams {
+  snapshotId: string
+  provider: string
+  capability: string
+}
+
+/** Cancel a typed environment invocation. */
+export interface EnvironmentCancelParams {
+  invocationId: string
+  authorization: ExecutionAuthorizationContext
+}
+
+/** Acknowledgement returned after a typed operation reaches a terminal state. */
+export interface EnvironmentInvokeResult {
+  readonly accepted: true
+}
+
+/** Progress emitted by a provider without exposing its raw MCP stream. */
+export interface EnvironmentProgressParams {
+  invocationId: string
+  state: 'queued' | 'running' | 'cancelling'
+  progress?: number
+  message?: string
+}
+
+/** Final result of a typed provider operation. */
+export interface EnvironmentResultParams {
+  invocationId: string
+  state: 'succeeded' | 'failed' | 'cancelled'
+  output?: { readonly [key: string]: JsonValue }
+  error?: { code: string; message: string }
+}
+
+/** Sandbox backend facts reported by the execution daemon. */
+export interface SandboxReport {
+  mode: 'bubblewrap' | 'off'
+  available: boolean
+  reason?: string
+  capabilities: string[]
 }
 
 /** 子进程已启动。 */
@@ -96,6 +201,35 @@ export interface ExitParams {
   exitCode: number | null
   signal: string | null
   error?: string
+}
+
+/** Request one outbound HTTPS tunnel over the authenticated daemon connection. */
+export interface NetworkOpenParams {
+  tunnelId: string
+  spawnId: string
+  host: string
+  port: number
+}
+
+/** Cloud-side result for one requested network tunnel. */
+export interface NetworkReadyParams {
+  tunnelId: string
+  accepted: boolean
+  reason?: string
+}
+
+/** Policy refusal for a network target in one authorized Shell execution. */
+export interface NetworkDeniedParams {
+  spawnId: string
+  tunnelId: string
+  target?: string
+  reason: string
+}
+
+/** Close one network tunnel. */
+export interface NetworkCloseParams {
+  tunnelId: string
+  reason?: string
 }
 
 interface RequestEnvelope<T> {

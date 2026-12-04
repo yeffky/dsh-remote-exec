@@ -36,9 +36,15 @@ src/
 │   ├── plugin-shell.ts    注册 ctx.shell 的远程实现
 │   ├── hub.ts             WebSocket server、Peer、事件分发
 │   └── shell-remote.ts    RemoteShellExecutor：seam 的具体实现
-├── daemon/daemon.ts       执行主机（无状态，只执行与回传）
-└── shared/protocol.ts     两端共用的消息契约
+├── daemon/daemon.ts       执行主机上的 Shell 与 typed operation 路由
+├── daemon/capability-registry.ts  本机 provider 注册、快照与受限调用
+└── shared/                两端共用的 RPC 和 capability 类型
 ```
+
+协议 v5 的 `hostRole` 用设备凭据固定，缺省为 `shell` 以兼容已部署 daemon。
+`typed` 与 `mobile` 宿主不报告 Shell 沙箱或 `workRoot`，也不能接收 Shell RPC；
+它们仍可通过 Hub 暴露经过注册、授权的 typed operation。Windows 桌面 Agent
+属于 `typed`，Android App 属于 `mobile`。
 
 ### 为什么 hub 是独立 service
 
@@ -59,13 +65,13 @@ shell 插件通过 `inject: ['remoteExecHub']` 依赖它。缺少 hub 时条目�
 │  Agent Loop                          │
 │  ├─ 模型、Policy、Ticket、会话状态    │
 │  ├─ 提供商凭据（当前仍在此）          │
-│  └─ 远程 seam 的云端一半              │
+│  └─ 远程 seam、授权与审计              │
 └──────────────┬───────────────────────┘
                │ WebSocket（执行主机主动外连）
-               │ 共享令牌鉴权
+               │ 设备专属 bearer token 鉴权
 ┌──────────────▼───────────────────────┐
 │  执行主机（较低信任）                 │
-│  ├─ daemon：只执行命令、回传结果      │
+│  ├─ daemon：执行 Shell 或已注册 operation │
 │  ├─ 工作目录（work-root）             │
 │  └─ 操作者的真实环境                  │
 └──────────────────────────────────────┘
@@ -82,24 +88,21 @@ super-agent 原文第 8.4 节把两条风险列为开放问题：
 1. 云端被攻破 → 其连接的全部设备面临被控制
 2. 端侧凭据进入模型上下文 → 正常执行中就会泄露
 
-本插件**尚未解决这两条**。当前状态与对应的后续变更：
+本插件增加了设备专属凭据、云端授权和 daemon 本地限制，但仍假设云端本身可信；每个 Windows/MCP/硬件 provider 也必须实现自己的最小权限。当前控制与残余风险如下：
 
 | 风险 | 现状 | 对应变更 |
 | --- | --- | --- |
-| 云端被攻破后可任意驱动执行主机 | 共享令牌鉴权，无其他约束 | `execution-sandbox` |
+| 云端被攻破后驱动执行主机 | 每台设备有独立凭据；typed operation 还受 task/project capability grant 与本机 operation 限制约束 | 云端仍是授权决策者；仍需逐个审核 provider 的本机权限 |
 | 端侧持有真实凭据 | 凭据仍在执行主机的 git 配置里 | `credential-proxy` |
-| 命令可读写工作目录外的文件 | 只有 work-root 路径检查 | `execution-sandbox` |
-| 命令可访问任意网络 | 无网络策略 | `execution-sandbox` |
+| 命令可读写工作目录外的文件 | Bubblewrap 将可写主机挂载限制在 work-root；沙箱不可用时 Shell 拒绝运行 | 宿主用户和本地 daemon 外围服务仍需正确配置 |
+| 命令可访问任意网络 | 默认关闭网络；HTTPS 经过云端和 daemon 双 allowlist 及 Shell grant | 内网访问必须由运维明确配置 |
 
 ### `sandboxMode` 声明的真实含义
 
-`plugin-shell.ts` 向 DSH 报告 `sandboxMode: 'workspace-write'`，因为
-`dsh-permission-presets` 要求一个具体模式才能组合。
-
-**这个声明目前不完整。** daemon 只做了一件事：拒绝 `cwd` 不在 `work-root`
-之下的请求。命令一旦跑起来，它可以读写该目录树之外的一切，也可以访问任意网络。
-
-代码注释与 README 都标注了这一点，避免被误读为安全保证。
+`plugin-shell.ts` 始终向 DSH 报告 `sandboxMode: 'workspace-write'`，使离线时也能
+组合权限预设。这个值不表示设备在线。每次 Shell 执行仍要求 Hub 返回已认证、协议
+就绪且报告 Bubblewrap 可用的 daemon；缺少这样的设备时请求失败，不会在云端本地执行。
+daemon 的 Bubblewrap 沙箱把可写主机挂载限制在配置的 `work-root`，网络默认关闭。
 
 ## 四、失败语义
 
@@ -155,10 +158,25 @@ daemon 按 64 KiB 分块推送，每块带整流的字节偏移。云端保留�
 `shell-remote.ts` 里最容易写错的部分——`result()` 必须在 settle 之后才读取
 超时/中止标志，否则会拿到调用时刻的旧快照。
 
-## 六、未实现
+## 六、能力发现与 typed invocation
+
+daemon 注册本机可信 provider，并通过无副作用探针生成限长、带 digest 的能力
+snapshot。Hub 保存在线设备快照，Worker 可以按 provider/capability 读取一个
+manifest。typed invocation 经设备、task/project、capability、snapshot、operation
+版本和资源上限校验后，走该设备的认证 WebSocket；daemon 再检查本地注册和 operation
+限制。进度、取消和终态都通过 invocation ID 关联。有限的幂等结果缓存在 daemon
+内存中；daemon 重启后不提供持久的 exactly-once 保证。能力发现本身不授权。
+
+通用能力调用不接受 Shell 命令、PowerShell、脚本或原始 MCP method。Shell 仍通过
+`ctx.shell` 以及原有 `shellExec`/`workspaceExec` 路径运行。当前示例
+`environment.info/system.describe` 只读平台和 sandbox 状态。`local` approval
+operation 在 daemon 没有本地确认 adapter 时拒绝执行。
+
+## 七、未实现
 
 - `spawnTerminal`：终端仿真，超出当前范围
 - 多设备调度：`hub.peer()` 只取第一台可用设备
+- Windows MCP daemon、剪映 desktop bridge、手机 daemon/app、Artifact Store 和硬件 provider 尚未实现
 - 文件系统远程化：`ctx.fs` 仍指向云端，因此执行主机上的文件对 Executor
   不可见 —— 这是当前最大的功能缺口
 - **daemon Git 凭据仍在执行主机**：`--prepare` 的 clone 使用执行主机已有的 Git
