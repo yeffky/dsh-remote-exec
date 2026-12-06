@@ -1,7 +1,7 @@
 # 计算资源与执行环境分离：个人开发应用调研
 
 日期：2026-11-20
-范围：个人开发者及单人项目；结合 DeepSeek 产品部的 Super-agent 设计文章与本仓库 `dsh-remote-exec` v0.1.0。
+范围：个人开发者及单人项目；结合 DeepSeek 产品部的 Super-agent 设计文章与本仓库 `dsh-remote-exec` v0.2.0。
 
 ## 摘要
 
