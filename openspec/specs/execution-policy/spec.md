@@ -2,30 +2,28 @@
 
 ## Purpose
 
-Let an operator decide what a remote command may do, with layered settings that a narrower scope can tighten but never loosen.
+Let an operator decide what a remote command may do through device-, repository-, and capability-scoped grants.
 
 ## Requirements
 
-### Requirement: Three layers combine by strictest wins
+### Requirement: Scoped grants govern execution
 
-The plugin SHALL resolve an effective policy from team, group, and member settings, taking the strictest value of each knob.
+The plugin SHALL use active grants matching the authenticated device, repository, and requested capabilities to decide whether execution is silent, reviewed, or denied. Without a matching grant, execution SHALL require user approval. Overlapping grants SHALL use the strictest matching mode.
 
-#### Scenario: A member tightens the team default
+#### Scenario: A matching always grant authorizes execution
 
-- **WHEN** the team allows execution and a member sets `never`
-- **THEN** that member's commands are refused
-- **AND** other members are unaffected.
+- **WHEN** an active grant matches the device, repository, and all requested capabilities with mode `always`
+- **THEN** the command may execute without per-command approval
 
-#### Scenario: A group cannot loosen the team
+#### Scenario: No grant matches
 
-- **WHEN** the team sets `never` and a group sets `always`
-- **THEN** the effective value stays `never`.
+- **WHEN** no active grant matches the request
+- **THEN** the command requires user approval
 
-#### Scenario: Settings are absent
+#### Scenario: Overlapping grants disagree
 
-- **WHEN** no policy is configured at any layer
-- **THEN** the effective execution policy is `ask`
-- **AND** the effective network mode is `deny`.
+- **WHEN** multiple active grants match with different modes
+- **THEN** the strictest matching mode governs the command
 
 ### Requirement: Approval gates precede execution
 

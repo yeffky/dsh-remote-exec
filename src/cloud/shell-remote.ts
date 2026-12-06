@@ -21,13 +21,17 @@ import type {
   ShellExecution,
   ShellProcessRead,
   ShellProcessStatus,
+  ShellSandboxInfo,
   ShellRunResult,
 } from '@deepseek-ai/dsh-shell'
+import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
 import type { SubprocessOutputRead } from '@deepseek-ai/dsh-subprocess'
-import { Methods } from '../shared/protocol.ts'
+import { Methods, RpcErrorCodes } from '../shared/protocol.ts'
 import type { ShellExecParams } from '../shared/protocol.ts'
+import { RemoteCallError } from './hub.ts'
 import type { ExitInfo, Peer, RemoteHub, SpawnState } from './hub.ts'
+import { ExecutionAuthorizationError, redactExecutionCommand, type ExecutionCapability, type ExecutionPolicyMode } from './execution-policy.ts'
 
 const DEFAULT_TIMEOUT_MS = 120_000
 const DEFAULT_MAX_TIMEOUT_MS = 600_000
@@ -49,6 +53,7 @@ const TICKET_ID = /^[A-Za-z0-9_-]{1,128}$/
 const GITHUB_REPOSITORY = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/
 const validRepository = (repository: string): boolean => GITHUB_REPOSITORY.test(repository)
   && repository.split('/').every(part => part !== '.' && part !== '..')
+const CREDENTIAL_ENV_KEY = /token|secret|password|passwd|credential|api[_-]?key|access[_-]?key|private[_-]?key|authorization/i
 
 const clamp = (value: number | undefined, min: number, max: number, fallback: number): number => {
   const n = value !== undefined && Number.isFinite(value) ? value : fallback
@@ -108,6 +113,8 @@ class RemoteShellProcess implements SpawnState {
   status: ShellProcessStatus = 'running'
   exitCode: number | null = null
   signal: NodeJS.Signals | null = null
+  sandboxRefusal: ShellSandboxInfo | undefined
+  sandboxRefusalReason: string | undefined
   /** 前台输出上限，超出后 `readOutput` 截断并标记 lossy。 */
   stdoutCap = DEFAULT_MAX_OUTPUT_BYTES
   /** 由 executor 注入：向 daemon 发 terminate。 */
@@ -201,6 +208,12 @@ class RemoteShellProcess implements SpawnState {
     this.settleResolve()
   }
 
+  deny(reason: string): void {
+    this.sandboxRefusal = { mode: 'workspace-write', denied: true }
+    this.sandboxRefusalReason = reason
+    this.settleWith({ exitCode: 126, signal: null, error: reason })
+  }
+
   kill(): boolean {
     if (this.status !== 'running') return false
     this.requestKill?.()
@@ -229,6 +242,7 @@ class RemoteShellProcess implements SpawnState {
           truncated: stdout.lossy || stdout.text.length > spec.stdoutMaxBytes,
         },
         stderr: { text: stderr.text, truncated: stderr.lossy },
+        ...(this.sandboxRefusal === undefined ? {} : { sandbox: this.sandboxRefusal }),
       }
     })
     return this.resultMemo
@@ -244,6 +258,54 @@ export interface RemoteShellExecutorConfig {
   maxTimeoutMs?: number
   maxOutputBytes?: number
   graceMs?: number
+  /** Must complete the cloud authorization gate before any RPC leaves this host. */
+  authorize?: (request: RemoteShellAuthorizationRequest) => Promise<RemoteShellAuthorization>
+  /** Structured audit sink; command values are redacted before delivery. */
+  audit?: (entry: RemoteShellAuditEntry) => void
+  /** Report an outcome record that could not be retained after the process settled. */
+  auditFailure?: (error: unknown) => void
+}
+
+/** Host-independent facts passed to the authorization provider. */
+export interface RemoteShellAuthorizationRequest {
+  readonly deviceId: string
+  readonly repository?: string
+  readonly ticket?: string
+  readonly workdir: string
+  readonly sessionId?: string
+  readonly command: string
+  readonly capabilities: readonly ExecutionCapability[]
+  readonly signal?: AbortSignal
+}
+
+/** Decision reference attached to an execution audit entry. */
+export interface RemoteShellAuthorization {
+  readonly kind: 'grant' | 'allowed-once'
+  readonly policy: 'always' | 'delegate' | 'ask'
+  readonly reference: string
+  readonly revision: number
+}
+
+/** One command decision or terminal process outcome. */
+export interface RemoteShellAuditEntry {
+  readonly event: 'decision' | 'finished'
+  readonly executionId: string
+  readonly deviceId: string
+  readonly repository?: string
+  readonly ticket?: string
+  readonly command: string
+  readonly directory: string
+  readonly capabilities?: readonly ExecutionCapability[]
+  readonly policy?: ExecutionPolicyMode
+  readonly authorizationRevision?: number
+  readonly decision?: 'grant' | 'allowed-once' | 'denied' | 'cancelled'
+  readonly reference?: string
+  readonly detail?: string
+  readonly exitCode?: number | null
+  readonly signal?: string | null
+  readonly timedOut?: boolean
+  readonly aborted?: boolean
+  readonly durationMs?: number
 }
 
 /**
@@ -254,13 +316,20 @@ export interface RemoteShellExecutorConfig {
  */
 export class RemoteShellExecutor {
   private readonly hub: RemoteHub
-  private readonly config: Required<RemoteShellExecutorConfig>
+  private readonly config: Required<Pick<RemoteShellExecutorConfig,
+    'cwd' | 'requireWorkspaceContext' | 'workspaceRepository' | 'timeoutMs' | 'maxTimeoutMs' | 'maxOutputBytes' | 'graceMs'>>
   private readonly workspaceRepositoryProvider?: () => string | undefined
+  private readonly authorize: RemoteShellExecutorConfig['authorize']
+  private readonly audit: RemoteShellExecutorConfig['audit']
+  private readonly auditFailure: RemoteShellExecutorConfig['auditFailure']
   private readonly live = new Map<string, RemoteShellProcess>()
 
   constructor(hub: RemoteHub, config: RemoteShellExecutorConfig = {}, workspaceRepositoryProvider?: () => string | undefined) {
     this.hub = hub
     this.workspaceRepositoryProvider = workspaceRepositoryProvider
+    this.authorize = config.authorize
+    this.audit = config.audit
+    this.auditFailure = config.auditFailure
     const workspaceRepository = config.workspaceRepository ?? ''
     if (workspaceRepository !== '' && !validRepository(workspaceRepository)) {
       throw new Error('workspaceRepository must be a GitHub owner/name identifier')
@@ -316,12 +385,74 @@ export class RemoteShellExecutor {
   /** 启动远程命令，返回 live handle。 */
   async execute(spec: ShellExecSpec): Promise<ShellExecution> {
     const peer: Peer = this.hub.peer()
+    const deviceId = peer.deviceId
+    if (deviceId === undefined) throw new Error('remote execution device has no authenticated stable identity')
+    const executionId = `sh-${randomUUID()}`
     const repository = this.workspaceRepositoryProvider?.() || this.config.workspaceRepository
-    const workspace = workspaceFromEnv({ ...spec.env, ...spec.dshEnv }, repository)
-    if (this.config.requireWorkspaceContext && workspace === undefined) {
-      throw new Error('Superagent workspace context is missing; refusing to run from the default cwd')
+    const safeCommand = redactExecutionCommand(spec.command)
+    const capabilities = requestedCapabilities(spec.command)
+    let workspace: ShellExecParams['workspace']
+    let remoteEnv: Record<string, string>
+    try {
+      remoteEnv = buildRemoteEnvironment(spec)
+      workspace = workspaceFromEnv({ ...spec.env, ...spec.dshEnv }, repository)
+      if (this.config.requireWorkspaceContext && workspace === undefined) {
+        throw new Error('Superagent workspace context is missing; refusing to run from the default cwd')
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      this.audit?.({
+        event: 'decision', executionId, deviceId, command: safeCommand, directory: basename(spec.workdir), capabilities,
+        decision: 'denied', reference: reason,
+        exitCode: spec.signal?.aborted === true ? null : 126, signal: null, aborted: spec.signal?.aborted === true,
+      })
+      return rejectedExecution(spec, reason, spec.signal?.aborted === true)
     }
-    const spawnId = `sh-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+    const directory = workspace?.ticket ?? basename(spec.workdir)
+    if (capabilities.includes('network') && !peer.supportsNetworkProxy) {
+      const reason = 'the execution host has no configured network proxy; network-dependent commands are denied before execution'
+      this.audit?.({
+        event: 'decision', executionId, deviceId, command: safeCommand, directory, capabilities,
+        ...workspace === undefined ? {} : { repository: workspace.repository, ticket: workspace.ticket },
+        decision: 'denied', reference: reason,
+        exitCode: 126, signal: null, aborted: false,
+      })
+      return rejectedExecution(spec, reason, false, { mode: 'workspace-write', denied: true })
+    }
+    if (this.authorize === undefined) throw new Error('remote execution authorization provider is unavailable')
+    let authorization: RemoteShellAuthorization
+    try {
+      authorization = await this.authorize({
+        deviceId,
+        ...workspace === undefined ? {} : { repository: workspace.repository, ticket: workspace.ticket },
+        workdir: spec.workdir,
+        ...typeof spec.dshEnv?.DSH_SESSION_ID === 'string' ? { sessionId: spec.dshEnv.DSH_SESSION_ID } : {},
+        command: spec.command,
+        capabilities,
+        ...spec.signal === undefined ? {} : { signal: spec.signal },
+      })
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      this.audit?.({
+        event: 'decision', executionId, deviceId, command: safeCommand, directory, capabilities,
+        ...workspace === undefined ? {} : { repository: workspace.repository, ticket: workspace.ticket },
+        decision: spec.signal?.aborted === true ? 'cancelled' : 'denied',
+        ...(error instanceof ExecutionAuthorizationError ? { policy: error.policy } : {}),
+        reference: reason,
+        exitCode: spec.signal?.aborted === true ? null : 126, signal: null, aborted: spec.signal?.aborted === true,
+      })
+      return rejectedExecution(spec, reason, spec.signal?.aborted === true)
+    }
+    this.audit?.({
+      event: 'decision', executionId, deviceId, command: safeCommand, directory, capabilities,
+      ...workspace === undefined ? {} : { repository: workspace.repository, ticket: workspace.ticket },
+      decision: authorization.kind,
+      policy: authorization.policy,
+      authorizationRevision: authorization.revision,
+      reference: authorization.reference,
+    })
+    const spawnId = executionId
+    const startedAt = Date.now()
     const proc = new RemoteShellProcess(spawnId)
     proc.stdoutCap = spec.stdoutMaxBytes
     this.live.set(spawnId, proc)
@@ -335,6 +466,7 @@ export class RemoteShellExecutor {
     // 首个原因决定分类：定时器先触发就是 timedOut，abort 先触发就是 aborted。
     let timedOut = false
     let aborted = false
+    let sandboxRefusal: ShellSandboxInfo | undefined
     let timer: NodeJS.Timeout | undefined
     const onAbort = (): void => { aborted = true; proc.kill() }
     if (spec.signal !== undefined) {
@@ -347,16 +479,41 @@ export class RemoteShellExecutor {
       spec.signal?.removeEventListener('abort', onAbort)
       this.live.delete(spawnId)
       peer.spawns.delete(spawnId)
+      try {
+        this.audit?.({
+          event: 'finished', executionId, deviceId, command: safeCommand, directory,
+          ...workspace === undefined ? {} : { repository: workspace.repository, ticket: workspace.ticket },
+          exitCode: proc.exitCode,
+          signal: proc.signal,
+          timedOut,
+          aborted,
+          policy: authorization.policy,
+          authorizationRevision: authorization.revision,
+          reference: authorization.reference,
+          ...(proc.sandboxRefusal === undefined ? {} : {
+            decision: 'denied' as const,
+            reference: proc.sandboxRefusalReason,
+          }),
+          durationMs: Date.now() - startedAt,
+        })
+      } catch (error) {
+        this.auditFailure?.(error)
+      }
     })
-
-    const remoteEnv: Record<string, string> = { ...ENV_OVERRIDES, ...spec.env, ...spec.dshEnv }
-    if (workspace !== undefined) delete remoteEnv.DSH_SUPERAGENT_DIR
 
     peer.call(workspace === undefined ? Methods.ShellExec : Methods.WorkspaceExec, {
       spawnId,
       command: spec.command,
       dir: this.dirFor(peer, spec.workdir, workspace),
       ...workspace === undefined ? {} : { workspace },
+      capabilities,
+      authorization: {
+        version: 1,
+        revision: authorization.revision,
+        decision: authorization.kind,
+        policy: authorization.policy,
+        reference: authorization.reference,
+      },
       env: remoteEnv,
       graceMs: this.config.graceMs,
       ...spec.stdin === undefined ? {} : { stdin: spec.stdin },
@@ -369,6 +526,40 @@ export class RemoteShellExecutor {
       }
     }).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error)
+      if (error instanceof RemoteCallError && error.code === RpcErrorCodes.PreparationFailed) {
+        proc.push('stderr', Buffer.from(`workspace preparation failed: ${message}\n`), 0)
+        proc.settleWith({ exitCode: 1, signal: null })
+        return
+      }
+      if (error instanceof RemoteCallError
+        && (error.code === RpcErrorCodes.WorkspaceDenied
+          || error.code === RpcErrorCodes.SandboxUnavailable
+          || error.code === RpcErrorCodes.SandboxDenied
+          || error.code === RpcErrorCodes.CapabilityDenied)) {
+        sandboxRefusal = {
+          mode: 'workspace-write',
+          denied: true,
+          ...(error.code === RpcErrorCodes.SandboxUnavailable ? { runnerFailed: true } : {}),
+        }
+        proc.push('stderr', Buffer.from(`execution denied: ${message}\n`), 0)
+        proc.settleWith({ exitCode: 126, signal: null })
+        try {
+          this.audit?.({
+            event: 'decision', executionId, deviceId, command: safeCommand, directory, capabilities,
+            ...workspace === undefined ? {} : { repository: workspace.repository, ticket: workspace.ticket },
+            decision: 'denied',
+            policy: authorization.policy,
+            authorizationRevision: authorization.revision,
+            reference: authorization.reference,
+            detail: `execution host denied the request (${error.code})`,
+            exitCode: 126,
+            signal: null,
+          })
+        } catch (auditError) {
+          this.auditFailure?.(auditError)
+        }
+        return
+      }
       proc.push('stderr', Buffer.from(`spawn failed: ${message}\n`), Number.MAX_SAFE_INTEGER)
       proc.settleWith({ exitCode: null, signal: null })
     })
@@ -383,7 +574,10 @@ export class RemoteShellExecutor {
       },
       readOutput: (): ShellProcessRead => proc.readOutput(),
       kill: (): boolean => proc.kill(),
-      result: (): Promise<ShellRunResult> => proc.result(() => ({ timedOut, aborted }), spec),
+      result: async (): Promise<ShellRunResult> => {
+        const result = await proc.result(() => ({ timedOut, aborted }), spec)
+        return sandboxRefusal === undefined ? result : { ...result, sandbox: sandboxRefusal }
+      },
     }
 
     return execution
@@ -396,4 +590,50 @@ export class RemoteShellExecutor {
     }
     this.live.clear()
   }
+}
+
+/** Reject credential-named cloud environment values before constructing a daemon RPC. */
+function buildRemoteEnvironment(spec: ShellExecSpec): Record<string, string> {
+  const env: Record<string, string> = { ...ENV_OVERRIDES, ...spec.env, ...spec.dshEnv }
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('DSH_')) delete env[key]
+  }
+  const credentialKey = Object.keys(env).find(key => CREDENTIAL_ENV_KEY.test(key))
+  if (credentialKey !== undefined) {
+    throw new Error(`remote Shell does not forward credential-shaped environment variable ${credentialKey}`)
+  }
+  return env
+}
+
+/** Return a normal Shell result for a request denied before any remote process starts. */
+function rejectedExecution(spec: ShellExecSpec, reason: string, aborted = false, sandbox?: ShellSandboxInfo): ShellExecution {
+  const proc = new RemoteShellProcess(`denied-${Date.now().toString(36)}`)
+  proc.stdoutCap = spec.stdoutMaxBytes
+  proc.push('stderr', Buffer.from(`${aborted ? 'execution cancelled' : 'execution denied'}: ${reason}\n`), 0)
+  proc.settleWith({ exitCode: aborted ? null : 126, signal: null })
+  return {
+    get status(): ShellProcessStatus { return proc.status },
+    get exitCode(): number | null { return proc.exitCode },
+    get signal(): NodeJS.Signals | null { return proc.signal },
+    get done(): Promise<void> { return proc.done },
+    get observed() {
+      return { stdout: proc.observedReader('stdout'), stderr: proc.observedReader('stderr') }
+    },
+    readOutput: (): ShellProcessRead => proc.readOutput(),
+    kill: (): boolean => proc.kill(),
+    result: async (): Promise<ShellRunResult> => {
+      const result = await proc.result(() => ({ timedOut: false, aborted }), spec)
+      return sandbox === undefined ? result : { ...result, sandbox }
+    },
+  }
+}
+
+/** Conservatively describe the capabilities every model-issued Shell command may use. */
+function requestedCapabilities(command: string): ExecutionCapability[] {
+  const capabilities: ExecutionCapability[] = ['workspace-read', 'workspace-write', 'process']
+  if (/(?:https?:\/\/|\b(?:curl|wget|ssh|scp|sftp|nc|ncat|npm|pnpm|yarn|pip|cargo|go\s+get|git\s+(?:clone|fetch|pull|push))\b)/i.test(command)) {
+    capabilities.push('network')
+  }
+  if (/(?:\/dev\/|\b(?:usb|bluetooth|gpio|serial)\b)/i.test(command)) capabilities.push('device')
+  return capabilities
 }

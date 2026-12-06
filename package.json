@@ -13,6 +13,18 @@
       "types": "./lib/plugin-hub.d.ts",
       "default": "./lib/plugin-hub.js"
     },
+    "./protocol": {
+      "types": "./lib/protocol.d.ts",
+      "default": "./lib/protocol.js"
+    },
+    "./capabilities": {
+      "types": "./lib/capabilities.d.ts",
+      "default": "./lib/capabilities.js"
+    },
+    "./providers": {
+      "types": "./lib/providers.d.ts",
+      "default": "./lib/providers.js"
+    },
     "./daemon": "./lib/daemon.js",
     "./package.json": "./package.json"
   },
@@ -25,27 +37,40 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "pnpm typecheck && pnpm test && pnpm build",
-    "daemon": "node lib/daemon.js"
+    "desktop:dev": "pnpm --dir desktop start",
+    "desktop:package:win": "pnpm --dir desktop package:win",
+    "daemon": "node lib/daemon.js",
+    "windows-agent": "node lib/windows-agent.js",
+    "inspect:jianying-mcp": "node lib/inspect-jianying-mcp.js"
   },
   "dependencies": {
+    "web-push": "3.6.7",
     "ws": "^8.22.1"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.5",
+    "@deepseek-ai/dsh-agent": "^0.2.1-alpha.2",
+    "@deepseek-ai/dsh-session": "^0.2.1-alpha.2",
     "@deepseek-ai/dsh-shell": "^0.2.1-alpha.2",
     "@deepseek-ai/dsh-subprocess": "^0.2.1-alpha.2",
+    "@deepseek-ai/dsh-typert-protocol": "^0.2.1-alpha.2",
+    "@deepseek-ai/dsh-user-approval": "^0.2.1-alpha.2",
     "@deepseek-ai/schemastery": "^3.18.5-alpha.1"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "file:/home/zjk/.local/share/npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/cordis",
+    "@deepseek-ai/dsh-agent": "file:/home/zjk/.local/share/npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-agent",
+    "@deepseek-ai/dsh-session": "file:/home/zjk/.local/share/npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-session",
     "@deepseek-ai/dsh-shell": "file:/home/zjk/.local/share/npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-shell",
+    "@deepseek-ai/dsh-subprocess": "file:/home/zjk/.local/share/npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-subprocess",
+    "@deepseek-ai/dsh-typert-protocol": "file:/home/zjk/.local/share/npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-typert-protocol",
+    "@deepseek-ai/dsh-user-approval": "file:/home/zjk/.local/share/npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-user-approval",
+    "@deepseek-ai/schemastery": "file:/home/zjk/.local/share/npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery",
     "@types/node": "22.20.0",
     "@types/ws": "8.18.1",
     "tsdown": "0.22.14",
     "typescript": "6.0.3",
-    "vitest": "4.1.8",
-    "@deepseek-ai/dsh-subprocess": "file:/home/zjk/.local/share/npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-subprocess",
-    "@deepseek-ai/schemastery": "file:/home/zjk/.local/share/npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/schemastery"
+    "vitest": "4.1.8"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"

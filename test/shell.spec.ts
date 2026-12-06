@@ -5,12 +5,14 @@
  * 云端侧的单元逻辑。断言与 `dsh-bash-local` 的契约对齐。
  */
 import { spawn, type ChildProcess } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { RemoteHub } from '../src/cloud/hub.ts'
 import { RemoteShellExecutor } from '../src/cloud/shell-remote.ts'
 
 const PORT = 7820
-const TOKEN = 'shell-test'
+const TOKEN = 'shell-test-0123456789abcdef0123456789abcdef'
+const DEVICE_ID = 'shell-test-wsl'
 const WORK_ROOT = '/tmp/dre-test/work'
 /** 等待 daemon 建立连接的轮询上限。 */
 const CONNECT_TIMEOUT_MS = 10_000
@@ -24,21 +26,22 @@ let daemon: ChildProcess
 let shell: RemoteShellExecutor
 
 beforeAll(async () => {
-  hub = new RemoteHub({ port: PORT, token: TOKEN })
+  hub = new RemoteHub({ port: PORT, devices: [{ id: DEVICE_ID, name: 'shell test WSL', token: TOKEN }] })
   await sleep(400)
 
   // 构建产物是 lib/daemon.js；测试从这里启动真实 daemon。
   daemon = spawn(process.execPath, [
-    new URL('../lib/daemon.js', import.meta.url).pathname,
+    fileURLToPath(new URL('../lib/daemon.js', import.meta.url)),
     '--endpoint', `ws://127.0.0.1:${PORT}`,
+    '--device-id', DEVICE_ID,
     '--token', TOKEN,
     '--work-root', WORK_ROOT,
   ], { stdio: ['ignore', 'ignore', 'pipe'] })
   daemon.stderr?.on('data', (chunk: Buffer) => { process.stderr.write(`[daemon] ${String(chunk)}`) })
 
   const deadline = Date.now() + CONNECT_TIMEOUT_MS
-  while (!hub.connected && Date.now() < deadline) await sleep(100)
-  if (!hub.connected) throw new Error(`daemon 未在 ${CONNECT_TIMEOUT_MS}ms 内连接`)
+  while (hub.listDevices().length === 0 && Date.now() < deadline) await sleep(100)
+  if (hub.listDevices().length === 0) throw new Error(`daemon 未在 ${CONNECT_TIMEOUT_MS}ms 内完成 ready 握手`)
 
   shell = new RemoteShellExecutor(hub, {
     cwd: WORK_ROOT,
@@ -49,10 +52,10 @@ beforeAll(async () => {
 }, CONNECT_TIMEOUT_MS + 5_000)
 
 afterAll(async () => {
-  shell.dispose()
-  daemon.kill('SIGTERM')
+  shell?.dispose()
+  daemon?.kill('SIGTERM')
   await sleep(300)
-  hub.close()
+  hub?.close()
 })
 
 describe('端侧连接', () => {

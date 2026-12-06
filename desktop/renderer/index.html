@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'" />
+  <title>DSH Local Agent</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./startup-dialog.css" />
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <div class="window-shell">
+    <header class="titlebar">
+      <div class="brand-mark" aria-hidden="true">DSH</div>
+      <div class="brand-copy"><strong>DSH Local</strong><span>Windows Agent</span></div>
+      <div class="title-spacer"></div>
+      <div id="header-status" class="status-pill status-unknown"><span class="status-dot"></span><span>尚未检查</span></div>
+    </header>
+
+    <div class="app-layout">
+      <aside class="sidebar">
+        <div class="device-label"><span class="device-glyph" aria-hidden="true">PC</span><div><strong>本机执行环境</strong><small id="device-subtitle">尚未配置</small></div></div>
+        <p class="nav-heading">管理</p>
+        <nav class="nav-list" aria-label="本地 Agent 页面">
+          <button class="nav-item active" data-page="overview" aria-current="page"><span aria-hidden="true">⌂</span>总览</button>
+          <button class="nav-item" data-page="connection"><span aria-hidden="true">↔</span>连接配置</button>
+          <button class="nav-item" data-page="capabilities"><span aria-hidden="true">◈</span>本地能力</button>
+          <button class="nav-item" data-page="providers"><span aria-hidden="true">▦</span>MCP Providers</button>
+          <button class="nav-item" data-page="startup"><span aria-hidden="true">◷</span>启动与连接</button>
+          <button class="nav-item" data-page="logs"><span aria-hidden="true">≡</span>运行记录</button>
+        </nav>
+        <div class="sidebar-bottom"><span>Hub 授权</span><strong>由远端 Hub 决定</strong></div>
+      </aside>
+
+      <main class="main-content">
+        <div class="page-heading">
+          <div><p class="eyebrow">LOCAL EXECUTION HOST</p><h1 id="page-title">本机执行环境</h1><p id="page-description" class="muted">查看 Agent 实际连接状态和当前登记的能力。</p></div>
+          <div class="heading-actions">
+            <button class="button button-secondary" id="refresh-button" type="button">重新检查</button>
+            <button class="button button-primary" id="start-button" type="button" disabled>启动 Agent</button>
+          </div>
+        </div>
+        <div id="notice" class="notice" hidden aria-live="polite"></div>
+
+        <section class="page active" data-view="overview">
+          <div class="overview-grid">
+            <div class="overview-stat"><span>Agent</span><strong id="overview-agent">未配置</strong><small id="overview-updated">等待本机状态</small></div>
+            <div class="overview-stat"><span>设备身份</span><strong id="overview-device">—</strong><small>typed host · 不提供 Shell</small></div>
+            <div class="overview-stat"><span>能力快照</span><strong id="overview-capabilities">—</strong><small id="overview-health">尚未收到 Hub readiness</small></div>
+          </div>
+          <section class="section-block">
+            <div class="section-title"><div><h2>连接路径</h2><p>Agent 与 Web 面板分别检查；本地端口只绑定回环。</p></div><button class="text-button" data-go="startup" type="button">配置连接 →</button></div>
+            <div class="connection-flow">
+              <div class="flow-node"><span class="flow-label">本机 Agent</span><strong id="flow-agent">未启动</strong><small id="flow-agent-detail">当前用户会话</small></div>
+              <span class="flow-arrow" aria-hidden="true">→</span>
+              <div class="flow-node"><span class="flow-label">SSH Agent 通道</span><strong id="flow-tunnel">未启用</strong><small id="flow-tunnel-detail">loopback · 17777 → Hub</small></div>
+              <span class="flow-arrow" aria-hidden="true">→</span>
+              <div class="flow-node"><span class="flow-label">远程 Hub</span><strong id="flow-hub">未配置</strong><small id="flow-hub-detail">等待 Hub readiness</small></div>
+            </div>
+          </section>
+          <section class="section-block">
+            <div class="section-title"><div><h2>本机能力</h2><p>能力发现不代表 Hub 已授予远程调用权限。</p></div><button class="text-button" data-go="capabilities" type="button">查看能力 →</button></div>
+            <div id="overview-capability-list" class="quiet-list"><p class="empty-state">Agent 在线后会显示当前能力快照。</p></div>
+          </section>
+          <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>远程调用仍需 Hub 按设备、任务/项目、capability 和授权版本校验。本机开关不会创建 Hub grant。</span></div>
+        </section>
+
+        <section class="page" data-view="connection" hidden>
+          <div class="section-intro"><h2>Hub 连接</h2><p>Token 使用 Windows 用户保护存储；界面不会读回原值。</p></div>
+          <form id="connection-form" class="form-section">
+            <label class="field"><span>Hub WebSocket endpoint</span><input name="endpoint" autocomplete="url" placeholder="wss://agent.example.com/remote-exec 或 ws://127.0.0.1:17777" /></label>
+            <label class="field"><span>稳定 device ID</span><input name="deviceId" autocomplete="off" placeholder="例如 windows-main" /></label>
+            <label class="field"><span>设备 Token <small id="token-hint">首次配置必填，至少 32 个字符</small></span><input name="token" type="password" autocomplete="new-password" placeholder="保存后仅显示已保存，不回显原值" /></label>
+            <label class="field"><span>能力刷新间隔（毫秒）</span><input name="refreshIntervalMs" type="number" min="10000" max="3600000" step="1000" /></label>
+            <div class="form-actions"><button class="button button-primary" type="submit">保存连接配置</button><span id="save-status" class="inline-status" aria-live="polite"></span></div>
+          </form>
+          <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>Agent 仅发布本机登记的 typed operation，不开放任意 Bash、PowerShell 或通用进程执行。</span></div>
+          <div id="legacy-import" class="legacy-import" hidden><span>检测到现有命令行 Agent 配置。导入会加密复制到桌面端，原 CLI 文件保持不变。</span><button class="button button-secondary" id="import-legacy-button" type="button">导入旧配置</button></div>
+        </section>
+
+        <section class="page" data-view="capabilities" hidden>
+          <div class="section-title"><div><h2>本地能力</h2><p>此处显示 Agent 上报的能力状态；本机工具在 MCP Providers 中配置和审核。</p></div><button class="button button-primary" data-go="providers" type="button">配置本地能力</button></div>
+          <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>本页展示 Agent 报告的真实快照。停止或断连时不会把上次状态显示为当前在线。</span></div>
+          <div id="capability-list" class="capability-list"><p class="empty-state">尚无已验证的 Agent capability 快照。</p></div>
+          <section class="section-block local-boundary"><div class="section-title"><div><h2>本地边界</h2><p>云端只能请求已登记的 operation。</p></div></div><div class="quiet-list"><div class="quiet-row"><strong>Shell / PowerShell</strong><span class="tag tag-neutral">未开放</span></div><div class="quiet-row"><strong>任意 MCP tool</strong><span class="tag tag-neutral">未映射不发布</span></div><div class="quiet-row"><strong>本地用户确认</strong><span class="tag tag-neutral">按 operation 要求</span></div></div></section>
+        </section>
+
+        <section class="page" data-view="providers" hidden>
+          <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>新发现的工具默认不开放。先本机探测，再审核来源/副作用，固定映射并记录 schema 指纹后才可启用。</span></div>
+          <div class="section-title provider-heading"><div><h2>已登记 Provider</h2><p>一个 Provider 故障不会隐藏其他 Provider。</p></div><div class="button-row"><button class="button button-secondary" id="show-jianying-form" type="button">配置剪映 MCP</button><button class="button button-primary" id="show-provider-form" type="button">添加通用 Provider</button></div></div>
+          <div id="provider-list" class="provider-list"><p class="empty-state">尚未配置 MCP Provider。</p></div>
+          <form id="jianying-form" class="provider-form" hidden>
+            <div class="form-header"><div><h2>剪映草稿 MCP</h2><p>固定使用 jianying-draft-mcp v0.1.1；Agent 启动时自动启动 MCP，停止 Agent 时关闭。</p></div><button class="text-button" id="cancel-jianying" type="button">取消</button></div>
+            <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>配置剪映前，请先保存 Hub endpoint、device ID 和设备 token。点击下方按钮并确认后，应用才会下载并运行安装程序。</span></div>
+            <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span id="jianying-install-state">应用会在本机专用 Python 3.12 虚拟环境安装固定版本。只有点击下方按钮后才会下载并运行安装程序。</span></div>
+            <div class="form-grid">
+              <div class="field field-wide"><span>允许读取的素材目录</span><div class="path-picker"><input id="jianying-asset-root" autocomplete="off" aria-label="允许读取的素材目录" placeholder="选择只包含允许素材的目录" /><button class="button button-secondary" type="button" data-jianying-directory="assetRoot">选择</button></div></div>
+              <div class="field field-wide"><span>MCP 工作目录</span><div class="path-picker"><input id="jianying-workspace" autocomplete="off" aria-label="MCP 工作目录" placeholder="选择独立于素材目录的工作目录" /><button class="button button-secondary" type="button" data-jianying-directory="workspace">选择</button></div></div>
+              <div class="field field-wide"><span>剪映草稿目录</span><div class="path-picker"><input id="jianying-draft-root" autocomplete="off" aria-label="剪映草稿目录" placeholder="选择剪映设置中的草稿目录" /><button class="button button-secondary" type="button" data-jianying-directory="draftRoot">选择</button></div></div>
+              <label class="field"><span>已核实的网络行为</span><select id="jianying-network"><option value="unknown">尚未核实</option><option value="none">确认不访问网络</option><option value="documented">确认仅访问已记录的域名</option></select></label>
+            </div>
+            <label class="check-row"><input id="jianying-review-confirmed" type="checkbox" /><span><strong>我已阅读项目来源、许可证、网络行为和副作用说明</strong><small>会在素材目录内读取媒体，并在剪映草稿目录创建新草稿；首期不导出、覆盖或删除项目。</small></span></label>
+            <div class="form-actions"><button class="button button-primary" id="setup-jianying" type="submit">安装、检查并配置</button><span id="jianying-setup-status" class="inline-status" aria-live="polite"></span></div>
+          </form>
+          <form id="provider-form" class="provider-form" hidden>
+            <div class="form-header"><div><h2>添加 MCP Provider</h2><p>配置只保存在本机；环境变量值加密保存且不会回显。</p></div><button class="text-button" id="cancel-provider" type="button">取消</button></div>
+            <div class="form-grid">
+              <label class="field"><span>Provider ID</span><input name="id" placeholder="dsh.local.provider" required /></label>
+              <label class="field"><span>Capability ID</span><input name="capabilityId" placeholder="provider.capability" required /></label>
+              <label class="field field-wide"><span>MCP 可执行文件绝对路径</span><input name="command" placeholder="C:\Tools\provider.exe" required /></label>
+              <label class="field field-wide"><span>参数（JSON 字符串数组）</span><input name="args" value="[]" /></label>
+              <label class="field field-wide"><span>工作目录（可选绝对路径）</span><input name="cwd" placeholder="C:\Work\provider" /></label>
+              <label class="field field-wide"><span>环境变量（每行 NAME=value；保存后仅显示名称）</span><textarea name="env" rows="3" placeholder="PROVIDER_MODE=local"></textarea></label>
+              <label class="field"><span>源码或发行来源</span><input name="reviewSource" placeholder="https://github.com/org/provider" /></label>
+              <label class="field"><span>许可证</span><input name="reviewLicense" placeholder="MIT / Apache-2.0 / 内部程序" /></label>
+              <label class="field"><span>网络访问</span><select name="reviewNetwork"><option value="unknown">尚未确认</option><option value="none">不访问网络</option><option value="documented">仅使用已记录的域名</option></select></label>
+              <label class="field"><span>副作用摘要</span><input name="reviewEffects" placeholder="只读 / 新建草稿 / 修改指定文件" /></label>
+            </div>
+            <label class="check-row"><input name="requiresInteractiveDesktop" type="checkbox" checked /><span><strong>需要交互桌面</strong><small>锁屏或注销时将报告 blocked/unavailable。</small></span></label>
+            <label class="check-row"><input name="reviewConfirmed" type="checkbox" /><span><strong>我已审核程序来源、许可证、网络访问、工具 schema 和副作用</strong><small>未完成审核时 Provider 保持禁用，不向 Hub 发布 capability。</small></span></label>
+            <div class="form-actions"><button class="button button-secondary" id="inspect-provider" type="button">本机探测工具</button><span id="provider-inspect-status" class="inline-status" aria-live="polite"></span></div>
+            <div id="discovered-tools" class="discovered-tools"></div>
+            <div class="form-actions"><button class="button button-primary" type="submit">保存为本地 Provider</button></div>
+          </form>
+        </section>
+
+        <section class="page" data-view="startup" hidden>
+          <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>Agent 需要当前登录用户会话。这里不创建 Windows Service；SSH 使用系统 OpenSSH，不保存服务器密码，也不跳过 host-key 检查。</span></div>
+          <section class="section-block"><div class="section-title"><div><h2>Windows 登录</h2><p>用户登录桌面后运行，不在 Session 0 启动。</p></div></div>
+            <label class="setting-row"><span><strong>登录后自动启动</strong><small>当前用户登录后打开 Agent 管理端。</small></span><input id="startup-toggle" type="checkbox" /></label>
+            <label class="setting-row"><span><strong>关闭窗口时留在托盘</strong><small>从托盘可重新打开或显式退出并停止本机 Agent。</small></span><input id="tray-toggle" type="checkbox" checked /></label>
+          </section>
+          <section class="section-block"><div class="section-title"><div><h2>SSH 隧道</h2><p>Agent Hub 与 Web 面板独立转发；本地绑定固定为 127.0.0.1。</p></div></div>
+            <label class="field"><span>本机 SSH config 的 Host alias</span><input id="ssh-alias" placeholder="例如 superagent-remote" /></label>
+            <div class="tunnel-config">
+              <div class="tunnel-card"><div class="setting-row"><span><strong>Agent Hub 通道</strong><small id="agent-tunnel-state">未启用</small></span><input id="agent-tunnel-enabled" type="checkbox" /></div><div class="field-pair"><label class="field"><span>本地端口</span><input id="agent-local-port" type="number" min="1" max="65535" value="17777" /></label><label class="field"><span>远程目标端口</span><input id="agent-target-port" type="number" min="1" max="65535" value="7777" /></label></div><label class="field"><span>SSH 主机可达的 Hub 地址</span><input id="agent-target-host" value="127.0.0.1" /></label><button class="button button-secondary" id="agent-tunnel-button" type="button">连接 Agent 隧道</button></div>
+              <div class="tunnel-card"><div class="setting-row"><span><strong>Web 面板</strong><small id="web-tunnel-state">未启用</small></span><input id="web-tunnel-enabled" type="checkbox" /></div><div class="field-pair"><label class="field"><span>本地端口</span><input id="web-local-port" type="number" min="1" max="65535" value="3082" /></label><label class="field"><span>远程目标端口</span><input id="web-target-port" type="number" min="1" max="65535" value="3082" /></label></div><label class="field"><span>SSH 主机可达的面板地址</span><input id="web-target-host" value="127.0.0.1" /></label><div class="button-row"><button class="button button-secondary" id="web-tunnel-button" type="button">连接面板隧道</button><button class="button button-secondary" id="open-panel-button" type="button" disabled>检查并打开面板</button></div></div>
+            </div>
+          </section>
+        </section>
+
+        <section class="page" data-view="logs" hidden>
+          <div class="section-title"><div><h2>最近的本机 Agent 日志</h2><p>内容经脱敏后显示；不记录 token 或 MCP 原始请求。</p></div><button class="button button-secondary" id="open-log-folder" type="button">打开日志目录</button></div>
+          <pre id="log-output" class="log-output">加载中…</pre>
+          <div class="form-actions"><button class="button button-secondary" id="preview-diagnostics" type="button">预览诊断摘要</button><button class="button button-primary" id="copy-diagnostics" type="button" disabled>复制诊断摘要</button><span id="diagnostics-status" class="inline-status" aria-live="polite"></span></div>
+          <pre id="diagnostics-preview" class="log-output" hidden aria-label="脱敏诊断摘要预览"></pre>
+        </section>
+      </main>
+    </div>
+  </div>
+  <dialog id="startup-dialog" class="startup-dialog" aria-labelledby="startup-dialog-title">
+    <div class="startup-dialog-content">
+      <div class="startup-dialog-mark" aria-hidden="true"><span id="startup-dialog-indicator"></span></div>
+      <p class="eyebrow">AGENT CONNECTION</p>
+      <h2 id="startup-dialog-title">正在启动 Agent</h2>
+      <p id="startup-dialog-summary" class="startup-dialog-summary">正在准备本机连接。</p>
+      <ol class="startup-steps" aria-live="polite">
+        <li id="startup-step-config" class="startup-step"><span class="step-marker">1</span><span><strong>检查本机配置</strong><small>读取设备身份和安全存储</small></span></li>
+        <li id="startup-step-tunnel" class="startup-step"><span class="step-marker">2</span><span><strong>建立 SSH 通道</strong><small id="startup-step-tunnel-detail">准备本机回环转发</small></span></li>
+        <li id="startup-step-hub" class="startup-step"><span class="step-marker">3</span><span><strong>连接云端 Hub</strong><small>通过加密设备凭据验证连接</small></span></li>
+        <li id="startup-step-ready" class="startup-step"><span class="step-marker">4</span><span><strong>等待 Hub 确认</strong><small>收到 readiness 后才显示在线</small></span></li>
+      </ol>
+      <div class="startup-dialog-actions"><button id="startup-dialog-close" class="button button-secondary" type="button">后台继续运行</button></div>
+    </div>
+  </dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

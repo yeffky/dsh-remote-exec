@@ -1,0 +1,55 @@
+{
+  "name": "dsh-windows-agent-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "main.mjs",
+  "scripts": {
+    "build:agent": "tsdown --config tsdown.config.ts",
+    "start": "pnpm build:agent && electron .",
+    "package:win": "pnpm build:agent && electron-builder --win nsis"
+  },
+  "dependencies": {
+    "ws": "^8.22.1"
+  },
+  "devDependencies": {
+    "electron": "^39.0.0",
+    "electron-builder": "^26.0.12",
+    "tsdown": "0.22.14",
+    "typescript": "6.0.3"
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "build": {
+    "appId": "com.dsh.remoteexec.windowsagent",
+    "productName": "DSH Local Agent",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.mjs",
+      "preload.cjs",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "agent-lib",
+        "to": "agent-lib"
+      },
+      {
+        "from": "node_modules/ws",
+        "to": "agent-lib/node_modules/ws"
+      }
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  }
+}
