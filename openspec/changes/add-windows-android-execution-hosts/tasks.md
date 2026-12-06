@@ -1,6 +1,6 @@
 # Tasks
 
-实施状态：Windows typed Agent、本地 MCP stdio bridge 和固定 `jianying-draft-mcp` adapter 已实现。候选源码固定到 commit `bbdc5b2bf8bc7d9ac2ec3184770fcfd8c6976731`；目标 Windows 机器尚未确认剪映版本或 provider 安装，实际 schema 指纹和目标机兼容性仍待审核，因此 capability 当前不能启用。剪映首个里程碑是在新建草稿目录生成可打开预览的可编辑草稿；导出和手机交付留待后续验收。Android 前台收件箱、UnifiedPush connector service、Hub 注册 API 和 Web Push sender 正在集成；connector 和 sender 尚未构建，也未在目标手机上验证。
+实施状态：Windows typed Agent、本地 MCP stdio bridge、固定 `jianying-draft-mcp` adapter 与 Electron 管理端已有实现。候选源码固定到 commit `bbdc5b2bf8bc7d9ac2ec3184770fcfd8c6976731`；目标 Windows 机器尚未确认剪映版本或 provider 安装，实际 schema 指纹和目标机兼容性仍待审核，因此 capability 当前不能启用。Android 前台 inbox、UnifiedPush connector、Hub 注册 API、artifact 存储与 Web Push sender 也已有实现；Android 构建、ntfy 部署和真机验收未完成。下方任务复合了实现与验收条件，未勾选项表示验收尚未完成，不代表相关源码一定不存在。剪映首个里程碑是在新建草稿目录生成可打开预览的可编辑草稿；导出和手机交付留待后续验收。Hub 插件、Windows Electron Agent 和 Android App 是独立部署单元。
 
 ## 1. Typed host protocol and Hub readiness
 

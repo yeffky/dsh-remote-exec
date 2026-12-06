@@ -35,9 +35,10 @@ export const Methods = {
 
 export type MethodName = (typeof Methods)[keyof typeof Methods]
 
-/** 端侧 → 云端的推送事件。 */
+/** WebSocket 两端的单向推送事件。 */
 export const Events = {
   Ready: 'ready',
+  ReadyAccepted: 'readyAccepted',
   Spawned: 'spawned',
   Output: 'output',
   Exit: 'exit',

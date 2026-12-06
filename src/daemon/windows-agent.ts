@@ -8,7 +8,7 @@ import WebSocket from 'ws'
 import { CapabilityRegistry, type LocalCapabilityDefinition, type LocalCapabilityProvider } from './capability-registry.ts'
 import { McpStdioClient, type McpStdioConfig } from './mcp-stdio.ts'
 import { createJianyingDraftProvider, type JianyingDraftAdapterConfig } from './jianying-draft-adapter.ts'
-import { CAPABILITY_SCHEMA_VERSION, type CapabilityInputKind, type CapabilityOutputKind, type OperationDescriptor } from '../shared/capabilities.ts'
+import { CAPABILITY_SCHEMA_VERSION, type CapabilityInputKind, type CapabilityOutputKind, type EnvironmentSummary, type OperationDescriptor } from '../shared/capabilities.ts'
 import { environmentSummaryDigest } from '../shared/capabilities.ts'
 import { Events, Methods, PROTOCOL_VERSION, event, failure, parse, request as rpcRequest, result } from '../shared/protocol.ts'
 import type { EnvironmentInvokeParams, JsonValue } from '../shared/protocol.ts'
@@ -19,12 +19,15 @@ const RECONNECT_MAX_MS = 30_000
 
 interface WindowsOperationConfig extends OperationDescriptor {
   readonly mcpTool: string
+  readonly schemaHash?: string
+  readonly enabled?: boolean
 }
 
 interface WindowsCapabilityConfig {
   readonly id: string
   readonly version: string
   readonly operations: readonly WindowsOperationConfig[]
+  readonly enabled?: boolean
 }
 
 interface WindowsProviderConfig {
@@ -33,6 +36,15 @@ interface WindowsProviderConfig {
   readonly requiresInteractiveDesktop: boolean
   readonly capabilities: readonly WindowsCapabilityConfig[]
   readonly jianyingDraft?: JianyingDraftAdapterConfig
+  readonly enabled?: boolean
+}
+
+export type WindowsAgentConnectionState = 'connecting' | 'handshaking' | 'online' | 'reconnecting' | 'error' | 'stopped'
+
+export interface WindowsAgentRuntimeStatus {
+  readonly state: WindowsAgentConnectionState
+  readonly updatedAt: string
+  readonly reason?: string
 }
 
 /** User-session configuration for the Windows Agent. */
@@ -43,6 +55,8 @@ export interface WindowsAgentConfig {
   readonly refreshIntervalMs: number
   readonly logPath?: string
   readonly providers: readonly WindowsProviderConfig[]
+  readonly onStatus?: (status: WindowsAgentRuntimeStatus) => void
+  readonly onCapabilities?: (summary: EnvironmentSummary) => void
 }
 
 /** Load and validate the local Windows Agent configuration file. */
@@ -51,6 +65,14 @@ export function readWindowsAgentConfig(path: string): WindowsAgentConfig {
   const stat = lstatSync(path)
   if (!stat.isFile()) throw new Error('Windows Agent config must be a regular file')
   const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
+  return validateWindowsAgentConfig(parsed, path)
+}
+
+/** Validate an in-memory configuration supplied by a trusted local host application. */
+export function validateWindowsAgentConfig(value: unknown, sourcePath = join(homedir(), 'AppData', 'Local', 'dsh-remote-exec', 'windows-agent.json')): WindowsAgentConfig {
+  if (!isAbsolute(sourcePath)) throw new TypeError('Windows Agent config path must be absolute')
+  const path = resolve(sourcePath)
+  const parsed: unknown = value
   if (!isRecord(parsed) || typeof parsed.endpoint !== 'string' || typeof parsed.deviceId !== 'string'
     || typeof parsed.token !== 'string' || !Array.isArray(parsed.providers)) throw new TypeError('invalid Windows Agent config')
   const endpoint = new URL(parsed.endpoint)
@@ -72,6 +94,20 @@ export function readWindowsAgentConfig(path: string): WindowsAgentConfig {
   return {
     endpoint: endpoint.toString(), deviceId: parsed.deviceId, token: parsed.token, refreshIntervalMs, providers,
     logPath: join(dirname(path), 'windows-agent.log'),
+    ...(typeof parsed.onStatus === 'function' ? { onStatus: parsed.onStatus as WindowsAgentConfig['onStatus'] } : {}),
+    ...(typeof parsed.onCapabilities === 'function'
+      ? { onCapabilities: parsed.onCapabilities as WindowsAgentConfig['onCapabilities'] } : {}),
+  }
+}
+
+/** Inspect a candidate MCP provider locally and return only tool names and schema fingerprints. */
+export async function inspectWindowsProvider(value: unknown): Promise<readonly { readonly name: string; readonly description?: string; readonly inputSchemaHash?: string }[]> {
+  const provider = readProviderConfig(value, 0)
+  const client = new McpStdioClient(provider.mcp)
+  try {
+    return await client.inspectTools()
+  } finally {
+    await client.close()
   }
 }
 
@@ -81,7 +117,16 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
   const registry = new CapabilityRegistry()
   const mcpClients = new Map<string, McpStdioClient>()
   registry.register(createWindowsLocalProvider())
-  for (const provider of config.providers) {
+  for (const configuredProvider of config.providers) {
+    if (configuredProvider.enabled === false) continue
+    const provider: WindowsProviderConfig = {
+      ...configuredProvider,
+      capabilities: configuredProvider.capabilities
+        .filter(capability => capability.enabled !== false)
+        .map(capability => ({ ...capability, operations: capability.operations.filter(operation => operation.enabled !== false) }))
+        .filter(capability => capability.operations.length > 0),
+    }
+    if (provider.jianyingDraft === undefined && provider.capabilities.length === 0) continue
     const client = new McpStdioClient(provider.mcp)
     mcpClients.set(provider.id, client)
     registry.register(provider.jianyingDraft === undefined
@@ -93,23 +138,44 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
   let socket: WebSocket | undefined
   let retryTimer: NodeJS.Timeout | undefined
   let refreshTimer: NodeJS.Timeout | undefined
+  let readinessTimer: NodeJS.Timeout | undefined
   let reconnectDelay = RECONNECT_MIN_MS
+  const reportStatus = (state: WindowsAgentConnectionState, reason?: string): void => {
+    try { config.onStatus?.({ state, updatedAt: new Date().toISOString(), ...(reason ? { reason } : {}) }) } catch { /* UI observers cannot disrupt the Agent. */ }
+  }
+  const reportCapabilities = (summary: EnvironmentSummary): void => {
+    try { config.onCapabilities?.(summary) } catch { /* UI observers cannot disrupt the Agent. */ }
+  }
   const send = (message: unknown): void => {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
   }
   const connect = (): void => {
     if (stopped) return
+    reportStatus('connecting')
     const current = new WebSocket(config.endpoint, { headers: { authorization: `Bearer ${config.token}` } })
     socket = current
     current.on('open', () => {
       reconnectDelay = RECONNECT_MIN_MS
+      reportStatus('handshaking')
+      readinessTimer = setTimeout(() => {
+        if (socket === current) reportStatus('error', 'readiness-timeout')
+      }, 15_000).unref()
       void advertise(current)
       refreshTimer = setInterval(() => { void publishChanges(current) }, config.refreshIntervalMs).unref()
     })
     current.on('message', (raw: unknown) => { void handleHubMessage(current, raw) })
-    current.on('close', () => {
+    current.on('close', (code, rawReason) => {
       if (socket !== current) return
       socket = undefined
+      if (readinessTimer !== undefined) clearTimeout(readinessTimer)
+      readinessTimer = undefined
+      const closeReason = rawReason.toString('utf8')
+      const duplicateDevice = code === 1008 && closeReason === 'device already connected'
+      if (duplicateDevice) {
+        reportStatus('error', 'device-already-connected')
+        return
+      }
+      reportStatus(stopped ? 'stopped' : 'reconnecting')
       if (refreshTimer !== undefined) clearInterval(refreshTimer)
       scheduleReconnect()
     })
@@ -128,6 +194,7 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
     try {
       const environment = await registry.refresh()
       if (socket !== current || current.readyState !== WebSocket.OPEN) return
+      reportCapabilities(environment)
       send(event(Events.Ready, {
         protocolVersion: PROTOCOL_VERSION,
         hostRole: 'typed',
@@ -145,7 +212,10 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
     if (socket !== current || current.readyState !== WebSocket.OPEN) return
     try {
       const environment = await registry.refresh()
-      if (socket === current && current.readyState === WebSocket.OPEN) send(event(Events.CapabilitiesUpdated, { environment }))
+      if (socket === current && current.readyState === WebSocket.OPEN) {
+        reportCapabilities(environment)
+        send(event(Events.CapabilitiesUpdated, { environment }))
+      }
     } catch (error) {
       writeAgentLog(config, 'capability refresh failed', safeError(error))
     }
@@ -153,6 +223,15 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
   const handleHubMessage = async (current: WebSocket, raw: unknown): Promise<void> => {
     if (socket !== current) return
     const message = parse(raw)
+    if (message?.method === Events.ReadyAccepted) {
+      const params = isRecord(message.params) ? message.params : undefined
+      if (params?.deviceId === config.deviceId && params.protocolVersion === PROTOCOL_VERSION) {
+        if (readinessTimer !== undefined) clearTimeout(readinessTimer)
+        readinessTimer = undefined
+        reportStatus('online')
+      }
+      return
+    }
     if (message === undefined || typeof message.id !== 'number' || typeof message.method !== 'string') return
     const id = message.id
     const params = message.params
@@ -199,12 +278,15 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
     stopped = true
     if (retryTimer !== undefined) clearTimeout(retryTimer)
     if (refreshTimer !== undefined) clearInterval(refreshTimer)
+    if (readinessTimer !== undefined) clearTimeout(readinessTimer)
     registry.cancelAll()
     socket?.close(1000, 'agent stopped')
     await Promise.all([...mcpClients.values()].map(client => client.close().catch(() => {})))
+    reportStatus('stopped')
   }
   process.once('SIGINT', () => { void stop() })
   process.once('SIGTERM', () => { void stop() })
+  reportStatus('connecting')
   connect()
   return stop
 }
@@ -240,7 +322,8 @@ function createMcpProvider(config: WindowsProviderConfig, client: McpStdioClient
   return {
     id: config.id,
     capabilities: config.capabilities.map(capability => {
-      const operations: OperationDescriptor[] = capability.operations.map(({ mcpTool: _mcpTool, ...descriptor }) => descriptor)
+      const operations: OperationDescriptor[] = capability.operations.map(({ mcpTool: _mcpTool, schemaHash: _schemaHash,
+        enabled: _enabled, ...descriptor }) => descriptor)
       const bindings = new Map(capability.operations.map(operation => [operation.id, operation]))
       return {
         id: capability.id,
@@ -254,9 +337,12 @@ function createMcpProvider(config: WindowsProviderConfig, client: McpStdioClient
           }
           const tools = await client.tools()
           const allConfiguredToolsAvailable = [...bindings.values()].every(operation => tools.has(operation.mcpTool))
-          return allConfiguredToolsAvailable
+          if (!allConfiguredToolsAvailable) return { status: 'unavailable', reason: 'configured-mcp-tool-unavailable' }
+          const schemasMatch = await Promise.all([...bindings.values()].map(async operation =>
+            operation.schemaHash === undefined || await client.toolInputSchemaHash(operation.mcpTool) === operation.schemaHash))
+          return schemasMatch.every(Boolean)
             ? { status: 'ready' }
-            : { status: 'unavailable', reason: 'configured-mcp-tool-unavailable' }
+            : { status: 'blocked', reason: 'configured-mcp-tool-schema-changed' }
         },
         handlers: Object.fromEntries([...bindings].map(([id, operation]) => [id,
           (input, signal) => client.callTool(operation.mcpTool, input, signal, operation.limits.timeoutMs),
@@ -320,6 +406,7 @@ function readProviderConfig(value: unknown, index: number): WindowsProviderConfi
   if (mcp.env !== undefined && !isStringRecord(mcp.env)) throw new TypeError(`invalid MCP environment for ${value.id}`)
   const capabilities = value.capabilities.map((entry, capabilityIndex) => readCapabilityConfig(entry, `${value.id}[${capabilityIndex}]`))
   if (typeof value.requiresInteractiveDesktop !== 'boolean') throw new TypeError(`requiresInteractiveDesktop must be configured for ${value.id}`)
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') throw new TypeError(`invalid enabled state for ${value.id}`)
   let jianyingDraft: JianyingDraftAdapterConfig | undefined
   if (value.adapter !== undefined) {
     if (value.adapter !== 'jianying-draft-mcp' || capabilities.length !== 0 || value.requiresInteractiveDesktop !== true
@@ -372,6 +459,7 @@ function readProviderConfig(value: unknown, index: number): WindowsProviderConfi
     },
     requiresInteractiveDesktop: value.requiresInteractiveDesktop,
     capabilities,
+    enabled: value.enabled !== false,
     ...(jianyingDraft === undefined ? {} : { jianyingDraft }),
   }
 }
@@ -391,13 +479,21 @@ function readCapabilityConfig(value: unknown, path: string): WindowsCapabilityCo
       || !['none', 'local', 'user'].includes(String(descriptor.approval)) || !isRecord(descriptor.limits)) {
       throw new TypeError(`invalid operation config: ${path}.operations[${index}]`)
     }
+    if (descriptor.enabled !== undefined && typeof descriptor.enabled !== 'boolean') {
+      throw new TypeError(`invalid operation enabled state: ${path}.operations[${index}]`)
+    }
+    if (descriptor.schemaHash !== undefined
+      && (typeof descriptor.schemaHash !== 'string' || !/^sha256-[a-f0-9]{64}$/.test(descriptor.schemaHash))) {
+      throw new TypeError(`invalid MCP schema fingerprint: ${path}.operations[${index}]`)
+    }
     return { ...descriptor, mcpTool } as WindowsOperationConfig
   })
   if (operations.length === 0 || new Set(operations.map(operation => operation.id)).size !== operations.length
     || new Set(operations.map(operation => operation.mcpTool)).size !== operations.length) {
     throw new TypeError(`Windows operations must be nonempty and uniquely mapped: ${path}`)
   }
-  return { id: value.id, version: value.version, operations }
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') throw new TypeError(`invalid capability enabled state: ${path}`)
+  return { id: value.id, version: value.version, operations, enabled: value.enabled !== false }
 }
 
 function readManifestRequest(value: unknown): { snapshotId: string; provider: string; capability: string } {

@@ -1,5 +1,7 @@
 node_modules/
+.pnpm-store/
 lib/
+desktop/agent-lib/
 dist/
 *.log
 .DS_Store

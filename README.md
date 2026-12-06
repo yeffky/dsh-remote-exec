@@ -95,6 +95,13 @@ characters on both sides. The Hub binds the token to that ID, rejects duplicate
 online connections, and exposes only authenticated devices that completed the
 versioned readiness handshake. Restarting the daemon preserves its ID.
 
+The Hub sends an empty WebSocket ping to each active peer every 15 seconds. If
+the peer misses a pong for one heartbeat interval, the Hub terminates the stale
+socket and removes the peer through the normal close path. A clean client close
+removes the peer immediately; a half-open network connection can take about
+15–30 seconds to expire. This heartbeat detects dead sockets and does not
+replace a healthy connection that is actively using the same device ID.
+
 The capability-aware handshake is protocol version 5. Existing protocol v5
 devices without `hostRole` remain Shell hosts. A device credential may declare
 `hostRole: "typed"` or `hostRole: "mobile"`; the Hub checks the reported role
@@ -345,6 +352,35 @@ The specification lives in `openspec/`. Read in this order:
 - **One execution host.** `hub.peer()` takes the first connected, identified,
   bubblewrap-ready device.
 - **No terminal.** `spawnTerminal` is unimplemented.
+
+## Windows Agent desktop app
+
+The Windows Agent desktop app is in [`desktop/`](desktop/README.md). It runs as
+the current Windows user and controls this machine's typed Agent, reviewed MCP
+providers, and optional loopback-only SSH tunnels. It does not manage Hub
+authorization grants and does not replace the existing CLI Agent.
+
+On a Windows development machine:
+
+```powershell
+cd desktop
+pnpm install
+pnpm start
+```
+
+To create a Windows NSIS installer:
+
+```powershell
+cd desktop
+pnpm package:win
+```
+
+The installer is written to `desktop/dist/`. See the desktop guide for setup,
+configuration storage, and current implementation limits.
+
+The Hub plugin, Windows Agent desktop app, and Android app are separate
+deployment units. Updating the Hub plugin does not update either client; build
+and deploy each client through its own platform workflow.
 
 ## License
 

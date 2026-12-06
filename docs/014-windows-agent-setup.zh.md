@@ -24,17 +24,25 @@ Hub 设备角色与 Windows 配置中的 `deviceId`、token 必须匹配。不�
 PowerShell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows-agent.ps1
 ```
 
+Agent 只有在 Hub 校验 `ready` 并返回匹配的 `readyAccepted` 后才显示在线。Hub 每 15 秒发送 WebSocket Ping，标准 WebSocket 客户端会自动返回 Pong；Agent 正常主动断开时，Hub 收到 close 后立即释放设备 ID。若旧 socket 因网络中断成为半开连接，Hub 会在心跳超时后清理。若旧 Agent 仍正常回应 Pong，则需先停止该实例；心跳不会强行替换健康连接。
+
 计划任务以当前用户的受限权限启动，隐藏普通控制台窗口，并在进程异常退出时重启。Agent 日志写入 `%LOCALAPPDATA%\dsh-remote-exec\windows-agent.log`。锁屏或用户注销后，桌面 capability 会变为 blocked/unavailable；恢复交互桌面后，健康刷新会重新上报。
 
 ## MCP provider
 
 通用 provider 在受 ACL 保护的本地 JSON 配置中固定 MCP server 的绝对可执行路径、参数、工作目录、环境变量、稳定 capability ID 和 tool 名映射。云端 invocation 不能选择工具名。
 
+Windows Electron 桌面端提供 **MCP Providers → 配置剪映 MCP** 的专用流程。用户选定三个本地目录并确认来源、许可证、网络行为和副作用后，桌面端才会安装固定版本、探测工具 schema，并登记剪映 provider。Provider 配置只写入本机加密设置；Agent 启动时自动启动该 MCP stdio 子进程，Agent 停止时关闭它，不需要额外启动入口。桌面端不会自动启动剪映，也不会自动创建或导出草稿。
+
 ### 剪映草稿 provider
 
 首期固定适配社区项目 [jianying-draft-mcp](https://github.com/Angelo236/jianying-draft-mcp) v0.1.1，源码 commit 为 `bbdc5b2bf8bc7d9ac2ec3184770fcfd8c6976731`。该项目按 Apache-2.0 发布，并在 `THIRD_PARTY_NOTICES.md` 和 `constraints-tested.txt` 中记录直接依赖与测试环境依赖；它生成可编辑草稿并提供显式安装操作。维护者说明 Windows 剪映兼容性尚待目标机验证。`install_draft` 成功只表示新草稿目录已写入，用户仍需在剪映中打开并检查。
 
-安装前先固定 tag 对应 commit，并审核该 commit 的源码、许可证、依赖清单、MCP 工具 schema 和运行时网络访问。仅在审核通过后，使用当前用户的独立 Python 3.12 虚拟环境安装，不要安装到系统 Python：
+桌面端专用向导将项目固定到以下仓库 commit，并在应用数据目录内创建独立 Python 3.12 虚拟环境，不安装到系统 Python。首次安装会连接 GitHub 和 Python 包源下载源码与依赖；该安装行为需要用户在桌面端明确确认。桌面端会要求选择已存在的素材目录、MCP 工作目录和剪映草稿目录，并拒绝素材目录与工作/草稿目录重叠。剪映草稿目录必须是用户从剪映设置中核实的真实目录。
+
+完成源码、许可证、依赖、MCP 工具 schema 和运行时网络访问审核后，用户可在 Electron 的 Provider 页面运行 **配置剪映 MCP**。向导检查 `get_capabilities`、`validate_draft_plan`、`create_draft`、`install_draft` 四个固定工具及其 schema 指纹，再登记固定 adapter。MCP 安装或工具探测失败时不会登记 provider。Agent 配置会要求用户再确认一次审核记录；确认后仍需点击 **启动/重启 Agent** 才会应用配置。
+
+如需脱离 Electron 手工安装或排障，可在当前用户的独立 Python 3.12 虚拟环境中执行：
 
 ```powershell
 py -3.12 -m venv "$env:USERPROFILE\.venvs\jianying-draft-mcp"
@@ -120,4 +128,6 @@ py -3.12 -m venv "$env:USERPROFILE\.venvs\jianying-draft-mcp"
 - 内置 `dsh.windows.local/environment.info/system.describe` 报告 Windows 平台与架构。
 - 内置 `dsh.windows.local/desktop.interactive/session.status` 探测当前输入桌面；锁屏、服务会话或探测失败时不报告 ready。
 - MCP capability 的健康状态独立于内置能力。一个 MCP provider 故障不会隐藏其他 provider。
-- 本仓库尚不携带剪映 MCP server、剪映安装器、真实账号凭据或可用的 Jianying tool 名称。完成部署前，需要在目标 Windows 机器安装并盘点对应 MCP server，再将实际 operation 映射写入本机配置。
+- 桌面端会在用户明确确认后安装固定版本的剪映 MCP server；仓库不携带 MCP 安装器二进制、真实账号凭据或用户素材。
+- 固定工具名和 schema 指纹检查只证明本机 MCP 协议兼容；目标 Windows/剪映版本兼容、剪映内实际打开预览、草稿目录权限和完整副作用仍须在目标机验收。
+- 剪映向导配置完成后，Agent 启动会托管 MCP server；停止 Agent 会关闭子进程。Agent 未启动时，MCP server 不会在后台单独运行。

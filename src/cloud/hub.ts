@@ -40,6 +40,7 @@ const log = (...args: unknown[]): void => {
 
 const MAX_NETWORK_TUNNELS = 8
 const MAX_DELIVERY_STATUS_BODY_BYTES = 4_096
+const PEER_HEARTBEAT_INTERVAL_MS = 15_000
 
 interface DownloadGrant {
   readonly deviceId: string
@@ -150,6 +151,8 @@ export class RemoteCallError extends Error {
 export class Peer {
   readonly id: string
   readonly socket: WebSocket
+  /** Whether this peer answered the most recent server heartbeat. */
+  isAlive = true
   /**
    * 执行主机存放工单目录的根，由它的 `ready` 事件上报。
    *
@@ -196,6 +199,8 @@ export class Peer {
     this.networkAllowedDomains = networkAllowedDomains
     this.compatibilityMode = compatibilityMode
     socket.on('message', (raw: unknown) => { this.onMessage(raw) })
+    socket.on('pong', () => { this.isAlive = true })
+    socket.on('error', error => { log(`端侧 WebSocket 错误 id=${this.id}`, error.message) })
     socket.on('close', () => { this.onClose() })
   }
 
@@ -292,6 +297,9 @@ export class Peer {
         this.capabilitySnapshots.clear()
         if (environment !== undefined) this.recordCapabilitySnapshot(environment)
         this.protocolReady = true
+        if (hostRole === 'typed') {
+          this.sendNetwork(Events.ReadyAccepted, { deviceId: this.deviceId, protocolVersion })
+        }
         break
       case Events.CapabilitiesUpdated: {
         if (!this.protocolReady || this.shellOnlyCompatibility) break
@@ -713,6 +721,7 @@ export class RemoteHub {
   readonly peers = new Map<string, Peer>()
   private readonly server: Server
   private readonly wss: WebSocketServer
+  private readonly heartbeatTimer: NodeJS.Timeout
   private authorizationRevision = 0
   private authorizationGrants: ExecutionGrant[]
   private environmentGrants: EnvironmentGrant[]
@@ -784,6 +793,24 @@ export class RemoteHub {
     this.onEnvironmentAudit = options.onEnvironmentAudit
     this.server = createServer((httpRequest, response) => { void this.handleDeliveryHttp(httpRequest, response) })
     this.wss = new WebSocketServer({ server: this.server })
+
+    this.heartbeatTimer = setInterval(() => {
+      for (const peer of this.peers.values()) {
+        if (peer.socket.readyState !== 1) continue
+        if (!peer.isAlive) {
+          log(`端侧心跳超时 device=${peer.deviceId ?? peer.id}`)
+          peer.socket.terminate()
+          continue
+        }
+        peer.isAlive = false
+        peer.socket.ping(undefined, undefined, error => {
+          if (error === undefined) return
+          log(`端侧心跳发送失败 device=${peer.deviceId ?? peer.id}`, error.message)
+          peer.socket.terminate()
+        })
+      }
+    }, PEER_HEARTBEAT_INTERVAL_MS)
+    this.heartbeatTimer.unref()
 
     this.wss.on('connection', (socket, req) => {
       const auth = req.headers.authorization ?? ''
@@ -1285,6 +1312,7 @@ export class RemoteHub {
   }
 
   close(): void {
+    clearInterval(this.heartbeatTimer)
     if (this.deliveryCleanupTimer !== undefined) clearInterval(this.deliveryCleanupTimer)
     for (const [, peer] of this.peers) {
       try { peer.socket.close() } catch { /* 已断开 */ }

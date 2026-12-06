@@ -37,6 +37,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "pnpm typecheck && pnpm test && pnpm build",
+    "desktop:dev": "pnpm --dir desktop start",
+    "desktop:package:win": "pnpm --dir desktop package:win",
     "daemon": "node lib/daemon.js",
     "windows-agent": "node lib/windows-agent.js",
     "inspect:jianying-mcp": "node lib/inspect-jianying-mcp.js"
