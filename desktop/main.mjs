@@ -93,6 +93,8 @@ function getPublicState() {
   const stored = readSettings()
   const profile = activeProfile ?? stored.profile
   const loginState = app.getLoginItemSettings()
+  const jianyingProvider = profile.providers.find(provider => provider.adapter === 'jianying-draft-mcp')
+  const jianyingEnvironment = jianyingProvider === undefined ? undefined : stored.providerEnv[jianyingProvider.id]
   return {
     configured: Boolean((profile.endpoint || profile.ssh.agent.enabled) && profile.deviceId),
     hasToken: typeof stored.token === 'string' && stored.token.length >= 32,
@@ -108,6 +110,13 @@ function getPublicState() {
     legacyConfigAvailable: existsSync(legacyConfigPath),
     secureStorageAvailable: safeStorage.isEncryptionAvailable(),
     jianyingMcpInstalled: existsSync(jianyingMcpExecutable),
+    // 只把剪映编辑表单需要的三个目录回传给界面，不暴露其他 MCP 环境变量。
+    jianyingSettings: jianyingProvider === undefined ? undefined : {
+      assetRoot: jianyingProvider.jianyingDraft?.assetRoot ?? '',
+      workspace: jianyingEnvironment?.JIANYING_WORKSPACE ?? '',
+      draftRoot: jianyingEnvironment?.JIANYING_DRAFT_ROOT ?? '',
+      network: jianyingProvider.review?.network ?? 'unknown',
+    },
   }
 }
 
@@ -790,7 +799,7 @@ async function setupJianyingMcp(input) {
       sideEffects: '仅读取素材目录并在剪映草稿目录创建新草稿；不导出、覆盖或删除现有工程。',
     },
   })
-  return saveProfile({ ...profile, providers })
+  return saveProfile({ profile: { ...profile, providers } })
 }
 
 function closeWindowForTray() {
@@ -800,8 +809,10 @@ function closeWindowForTray() {
 }
 
 function createTray() {
-  const iconData = 'data:image/svg+xml;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><rect x="2" y="2" width="28" height="28" rx="8" fill="#176c5b"/><path d="M8 10h16v3h-6v10h-4V13H8z" fill="#fff"/></svg>').toString('base64')
-  tray = new Tray(nativeImage.createFromDataURL(iconData))
+  const trayIconPath = path.join(app.getAppPath(), 'assets', 'dsh-tray.ico')
+  const trayIcon = nativeImage.createFromPath(trayIconPath)
+  if (trayIcon.isEmpty()) throw new Error('Tray icon could not be loaded')
+  tray = new Tray(trayIcon)
   tray.setToolTip('DSH Local Agent')
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: '打开 DSH Local Agent', click: () => mainWindow?.show() },
