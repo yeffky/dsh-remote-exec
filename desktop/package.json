@@ -30,6 +30,7 @@
     "files": [
       "main.mjs",
       "preload.cjs",
+      "assets/**/*",
       "renderer/**/*",
       "package.json"
     ],
@@ -44,6 +45,7 @@
       }
     ],
     "win": {
+      "icon": "assets/dsh-tray.ico",
       "target": "nsis"
     },
     "nsis": {

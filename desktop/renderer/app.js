@@ -212,7 +212,14 @@ function render() {
   byId('jianying-install-state').textContent = state.jianyingMcpInstalled
     ? '剪映 MCP v0.1.1 已在应用专用环境中安装；Agent 启动时会检查并托管它。'
     : '需要 Python 3.12。安装会使用应用专用虚拟环境和固定 commit；只有点击安装按钮后才会下载和运行。'
-  byId('setup-jianying').textContent = state.jianyingMcpInstalled ? '检查并配置剪映 MCP' : '安装、检查并配置'
+  const jianyingEditing = jianyingForm.dataset.editing === 'true'
+  const hasJianyingProvider = Boolean(state.jianyingSettings)
+  byId('show-jianying-form').textContent = hasJianyingProvider ? '编辑剪映 MCP' : '配置剪映 MCP'
+  byId('jianying-form-title').textContent = jianyingEditing ? '编辑剪映草稿 MCP' : '剪映草稿 MCP'
+  byId('setup-jianying').textContent = jianyingEditing
+    ? '保存并重新审核'
+    : state.jianyingMcpInstalled ? '检查并配置剪映 MCP' : '安装、检查并配置'
+  if (jianyingEditing) byId('jianying-install-state').textContent = '修改后会重新检查固定工具和 schema；本机目录审核通过后保存新配置。'
   byId('token-hint').textContent = state.hasToken ? '已安全保存；留空以保留当前 token' : '首次配置必填，至少 32 个字符'
   updateStartupDialog()
 }
@@ -407,13 +414,30 @@ function renderProviders(providers) {
     remove.className = 'text-button'
     remove.textContent = '移除'
     remove.addEventListener('click', () => removeProvider(provider.id))
-    actions.append(toggle, remove)
+    if (isJianying) {
+      const edit = document.createElement('button')
+      edit.type = 'button'
+      edit.className = 'button button-secondary'
+      edit.textContent = '编辑'
+      edit.addEventListener('click', () => showJianyingSetup(true))
+      actions.append(toggle, edit, remove)
+    } else {
+      actions.append(toggle, remove)
+    }
     card.append(top, meta, operations, actions)
     list.append(card)
   }
 }
 
-function showJianyingSetup() {
+function showJianyingSetup(edit = false) {
+  const settings = edit ? state?.jianyingSettings : undefined
+  byId('jianying-asset-root').value = settings?.assetRoot ?? ''
+  byId('jianying-workspace').value = settings?.workspace ?? ''
+  byId('jianying-draft-root').value = settings?.draftRoot ?? ''
+  byId('jianying-network').value = settings?.network ?? 'unknown'
+  byId('jianying-review-confirmed').checked = false
+  jianyingForm.dataset.editing = edit ? 'true' : 'false'
+  render()
   jianyingForm.hidden = false
   jianyingForm.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
@@ -515,8 +539,12 @@ byId('show-provider-form').addEventListener('click', () => {
 })
 byId('cancel-provider').addEventListener('click', () => { providerForm.hidden = true })
 
-byId('show-jianying-form').addEventListener('click', showJianyingSetup)
-byId('cancel-jianying').addEventListener('click', () => { jianyingForm.hidden = true })
+byId('show-jianying-form').addEventListener('click', () => showJianyingSetup(Boolean(state?.jianyingSettings)))
+byId('cancel-jianying').addEventListener('click', () => {
+  jianyingForm.hidden = true
+  jianyingForm.dataset.editing = 'false'
+  render()
+})
 
 document.querySelectorAll('[data-jianying-directory]').forEach(button => button.addEventListener('click', async event => {
   const target = event.currentTarget
@@ -557,9 +585,11 @@ byId('jianying-form').addEventListener('submit', async event => {
       reviewConfirmed: true,
     })
     state = result.state
+    configurationDirty = true
     jianyingForm.hidden = true
+    jianyingForm.dataset.editing = 'false'
     render()
-    showToast('剪映 MCP 已配置。启动 Agent 时会自动启动 MCP Server。')
+    showToast('剪映 MCP 配置已保存；点击右上角按钮以应用并重启 Agent。')
   } catch (error) {
     status.textContent = messageOf(error)
     status.classList.add('error')

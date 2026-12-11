@@ -91,8 +91,8 @@
           <div class="section-title provider-heading"><div><h2>已登记 Provider</h2><p>一个 Provider 故障不会隐藏其他 Provider。</p></div><div class="button-row"><button class="button button-secondary" id="show-jianying-form" type="button">配置剪映 MCP</button><button class="button button-primary" id="show-provider-form" type="button">添加通用 Provider</button></div></div>
           <div id="provider-list" class="provider-list"><p class="empty-state">尚未配置 MCP Provider。</p></div>
           <form id="jianying-form" class="provider-form" hidden>
-            <div class="form-header"><div><h2>剪映草稿 MCP</h2><p>固定使用 jianying-draft-mcp v0.1.1；Agent 启动时自动启动 MCP，停止 Agent 时关闭。</p></div><button class="text-button" id="cancel-jianying" type="button">取消</button></div>
-            <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>配置剪映前，请先保存 Hub endpoint、device ID 和设备 token。点击下方按钮并确认后，应用才会下载并运行安装程序。</span></div>
+            <div class="form-header"><div><h2 id="jianying-form-title">剪映草稿 MCP</h2><p>固定使用 jianying-draft-mcp v0.1.1；Agent 启动时自动启动 MCP，停止 Agent 时关闭。</p></div><button class="text-button" id="cancel-jianying" type="button">取消</button></div>
+            <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>提交时会检查固定工具和 schema，并重新审核目录权限；如果指定版本已安装，不会重复下载。</span></div>
             <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span id="jianying-install-state">应用会在本机专用 Python 3.12 虚拟环境安装固定版本。只有点击下方按钮后才会下载并运行安装程序。</span></div>
             <div class="form-grid">
               <div class="field field-wide"><span>允许读取的素材目录</span><div class="path-picker"><input id="jianying-asset-root" autocomplete="off" aria-label="允许读取的素材目录" placeholder="选择只包含允许素材的目录" /><button class="button button-secondary" type="button" data-jianying-directory="assetRoot">选择</button></div></div>
