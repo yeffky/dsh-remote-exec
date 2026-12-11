@@ -50,6 +50,7 @@ const ENV_OVERRIDES: Readonly<Record<string, string>> = {
 }
 
 const TICKET_ID = /^[A-Za-z0-9_-]{1,128}$/
+const DEVICE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const GITHUB_REPOSITORY = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/
 const validRepository = (repository: string): boolean => GITHUB_REPOSITORY.test(repository)
   && repository.split('/').every(part => part !== '.' && part !== '..')
@@ -264,6 +265,8 @@ export interface RemoteShellExecutorConfig {
   audit?: (entry: RemoteShellAuditEntry) => void
   /** Report an outcome record that could not be retained after the process settled. */
   auditFailure?: (error: unknown) => void
+  /** Trusted Superagent lookup; returned ticket targets override any caller supplied DSH_EXECUTION_DEVICE_ID. */
+  executionDeviceForSession?: (sessionId: string) => string | undefined
 }
 
 /** Host-independent facts passed to the authorization provider. */
@@ -322,6 +325,7 @@ export class RemoteShellExecutor {
   private readonly authorize: RemoteShellExecutorConfig['authorize']
   private readonly audit: RemoteShellExecutorConfig['audit']
   private readonly auditFailure: RemoteShellExecutorConfig['auditFailure']
+  private readonly executionDeviceForSession: RemoteShellExecutorConfig['executionDeviceForSession']
   private readonly live = new Map<string, RemoteShellProcess>()
 
   constructor(hub: RemoteHub, config: RemoteShellExecutorConfig = {}, workspaceRepositoryProvider?: () => string | undefined) {
@@ -330,6 +334,7 @@ export class RemoteShellExecutor {
     this.authorize = config.authorize
     this.audit = config.audit
     this.auditFailure = config.auditFailure
+    this.executionDeviceForSession = config.executionDeviceForSession
     const workspaceRepository = config.workspaceRepository ?? ''
     if (workspaceRepository !== '' && !validRepository(workspaceRepository)) {
       throw new Error('workspaceRepository must be a GitHub owner/name identifier')
@@ -348,6 +353,10 @@ export class RemoteShellExecutor {
   /** 补默认值与上限，返回完整 spec。 */
   resolve(request: ShellExecRequest): ShellExecSpec {
     const cfg = this.config
+    const sessionId = request.dshEnv?.DSH_SESSION_ID
+    const ticketDeviceId = typeof sessionId === 'string' ? this.executionDeviceForSession?.(sessionId) : undefined
+    const dshEnv = request.dshEnv === undefined && ticketDeviceId === undefined ? undefined
+      : { ...request.dshEnv, ...(ticketDeviceId === undefined ? {} : { DSH_EXECUTION_DEVICE_ID: ticketDeviceId }) }
     return {
       command: request.command,
       workdir: request.workdir ?? cfg.cwd,
@@ -357,7 +366,7 @@ export class RemoteShellExecutor {
       ...request.signal === undefined ? {} : { signal: request.signal },
       ...request.stdin === undefined ? {} : { stdin: request.stdin },
       ...request.env === undefined ? {} : { env: request.env },
-      ...request.dshEnv === undefined ? {} : { dshEnv: request.dshEnv },
+      ...dshEnv === undefined ? {} : { dshEnv },
       sandboxPolicy: request.sandboxPolicy,
     }
   }
@@ -384,7 +393,16 @@ export class RemoteShellExecutor {
 
   /** 启动远程命令，返回 live handle。 */
   async execute(spec: ShellExecSpec): Promise<ShellExecution> {
-    const peer: Peer = this.hub.peer()
+    const requestedDeviceId = spec.dshEnv?.DSH_EXECUTION_DEVICE_ID
+    if (requestedDeviceId !== undefined && !DEVICE_ID.test(requestedDeviceId)) {
+      return rejectedExecution(spec, 'DSH_EXECUTION_DEVICE_ID is invalid')
+    }
+    let peer: Peer
+    try {
+      peer = this.hub.peer(requestedDeviceId)
+    } catch (error) {
+      return rejectedExecution(spec, error instanceof Error ? error.message : String(error))
+    }
     const deviceId = peer.deviceId
     if (deviceId === undefined) throw new Error('remote execution device has no authenticated stable identity')
     const executionId = `sh-${randomUUID()}`
