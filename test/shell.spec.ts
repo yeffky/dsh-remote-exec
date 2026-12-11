@@ -48,6 +48,7 @@ beforeAll(async () => {
     timeoutMs: 30_000,
     maxTimeoutMs: 60_000,
     maxOutputBytes: 4096,
+    authorize: async () => ({ kind: 'grant', policy: 'always', reference: 'shell-test', revision: 0 }),
   })
 }, CONNECT_TIMEOUT_MS + 5_000)
 
@@ -92,6 +93,29 @@ describe('resolve 的默认值与上限', () => {
 
   it('把超时收敛到上限', () => {
     expect(shell.resolve({ command: 'x', timeoutMs: 999_999 }).timeoutMs).toBe(60_000)
+  })
+})
+
+describe('shell 目标元数据', () => {
+  it('接受有效的 DSH_EXECUTION_DEVICE_ID，且不把它传入远程子进程环境', async () => {
+    const execution = await shell.execute(shell.resolve({
+      command: 'printenv DSH_EXECUTION_DEVICE_ID || true',
+      dshEnv: { DSH_EXECUTION_DEVICE_ID: DEVICE_ID },
+    }))
+    const result = await execution.result()
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout.text).toBe('')
+  })
+
+  it('拒绝格式无效的 DSH_EXECUTION_DEVICE_ID，且不启动命令', async () => {
+    const execution = await shell.execute(shell.resolve({
+      command: 'printf ran',
+      dshEnv: { DSH_EXECUTION_DEVICE_ID: 'invalid device id' },
+    }))
+    const result = await execution.result()
+    expect(result.exitCode).toBe(126)
+    expect(result.stdout.text).toBe('')
+    expect(result.stderr.text).toContain('DSH_EXECUTION_DEVICE_ID is invalid')
   })
 })
 

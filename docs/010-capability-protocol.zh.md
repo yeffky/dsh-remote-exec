@@ -14,6 +14,12 @@ Hub 每 15 秒向活动 WebSocket peer 发送空 Ping。Peer 对 Ping 自动返�
 
 Hub 将已验证的摘要保存为 `CapabilitySnapshot`，并通过 `listDevices`、`listCapabilities` 和 `capabilitySnapshot` 提供安全投影。Worker 请求详细 manifest 时需同时提供 `snapshotId`、`provider` 和 `capability`；Hub 核对声明、有效期和返回 manifest 的 provider/ID/version/status/operations，再把单项 manifest 返回给 Worker。能力摘要可以在设备连接期间更新，每次更新都会产生新的快照版本；运行中的调用仍绑定创建时的快照和授权 revision。能力发现不会自动授予执行权限。
 
+## Shell 目标设备路由
+
+Superagent Router 在接受请求并创建 Ticket 时，按请求意图从 `listDevices` 返回的在线设备中选择 Shell 目标，并将设备 ID 绑定到 Ticket 的 Worker Session。Worker 运行时在每次 `ctx.shell` 调用中设置 `dshEnv.DSH_EXECUTION_DEVICE_ID`。目标必须有已认证连接、协议就绪状态、`hostRole: "shell"`，以及 `mode: "bubblewrap"` 且 `available: true` 的沙箱报告。能力清单中的设备条目不是授权凭据；Hub 仍以实际承载 RPC 的认证 peer 身份进行授权和审计。
+
+只有一台合格 Shell 设备时，Hub 兼容无目标的旧调用并使用该设备。多台合格设备时缺少目标、目标 ID 格式无效、目标离线或不合格，都会在启动命令前拒绝；Hub 不会按连接顺序选择，也不会回退到另一设备。`DSH_EXECUTION_DEVICE_ID` 仅是云端路由元数据，构造远端子进程环境时会剔除 `DSH_*` 字段。
+
 现有 `shellExec`、`workspaceExec` 和 Ticket workspace 隔离继续沿用原路径。typed capability invocation 以 `invocationId`、`taskId`、`stepId`、可选 `projectId`、`provider`、`capability`/`capabilityVersion`、`operation`/`operationVersion`、`snapshotId`、`authorization`、`expiresAt`、`limits`、`idempotencyKey` 和结构化 JSON/reference 输入为边界，不把任意 Bash 或原始 MCP method 暴露给 Router。
 
 当前 Hub 和 daemon 已支持具名 operation 的异步运行、进度、终态、取消、task/project grant、用户审批、审计和有限的内存幂等缓存。Hub 在分发前检查 grant；daemon 执行前再核对当前 snapshot、manifest 版本、operation 注册和资源限制。Shell 不是 generic capability operation，仍通过 `ctx.shell` 执行。

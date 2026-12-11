@@ -95,6 +95,25 @@ characters on both sides. The Hub binds the token to that ID, rejects duplicate
 online connections, and exposes only authenticated devices that completed the
 versioned readiness handshake. Restarting the daemon preserves its ID.
 
+### Shell device routing
+
+When multiple shell devices are connected, the Superagent Router chooses one
+eligible device when it accepts a request into a Ticket, using the request intent
+and available device inventory. The Ticket keeps that target for its Worker turns;
+the Worker runtime attaches its authenticated device ID as request metadata:
+
+```ts
+await ctx.shell({ command: 'hostname', dshEnv: { DSH_EXECUTION_DEVICE_ID: ticket.execution.deviceId } })
+```
+
+A shell device is eligible only when it is authenticated and online, has completed
+the current protocol handshake, reports the `shell` role, and reports an available
+`bubblewrap` sandbox. A single eligible device remains the implicit target for
+older callers. With multiple eligible devices, a missing target is rejected as
+ambiguous. A named device that is offline or ineligible is rejected; the Hub never
+substitutes another device. The routing field is cloud-side metadata and is
+stripped before the remote child process environment is constructed.
+
 The Hub sends an empty WebSocket ping to each active peer every 15 seconds. If
 the peer misses a pong for one heartbeat interval, the Hub terminates the stale
 socket and removes the peer through the normal close path. A clean client close

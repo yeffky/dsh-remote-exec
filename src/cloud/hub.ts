@@ -151,6 +151,8 @@ export class RemoteCallError extends Error {
 export class Peer {
   readonly id: string
   readonly socket: WebSocket
+  readonly connectedAt = Date.now()
+  lastPongAt?: number
   /** Whether this peer answered the most recent server heartbeat. */
   isAlive = true
   /**
@@ -199,7 +201,7 @@ export class Peer {
     this.networkAllowedDomains = networkAllowedDomains
     this.compatibilityMode = compatibilityMode
     socket.on('message', (raw: unknown) => { this.onMessage(raw) })
-    socket.on('pong', () => { this.isAlive = true })
+    socket.on('pong', () => { this.isAlive = true; this.lastPongAt = Date.now() })
     socket.on('error', error => { log(`端侧 WebSocket 错误 id=${this.id}`, error.message) })
     socket.on('close', () => { this.onClose() })
   }
@@ -699,6 +701,21 @@ export interface ExecutionDevice {
   }
 }
 
+/** Safe operator-facing connection state for one configured execution device. */
+export interface ExecutionDeviceStatus {
+  readonly id: string
+  readonly name: string
+  readonly hostRole: 'shell' | 'typed' | 'mobile'
+  readonly state: 'offline' | 'handshaking' | 'online' | 'checking'
+  readonly protocolReady: boolean
+  readonly shellEligible: boolean
+  readonly platform?: string
+  readonly protocolVersion?: number
+  readonly connectedAt?: string
+  readonly lastPongAt?: string
+  readonly sandbox?: { readonly mode: string; readonly available: boolean }
+}
+
 /** Safe worker-facing projection of one provider capability. */
 export interface ExecutionCapabilityStatus {
   readonly deviceId: string
@@ -729,6 +746,7 @@ export class RemoteHub {
   private readonly networkAllowedDomains: readonly string[]
   private readonly compatibilityMode: 'reject' | 'shell-only'
   private readonly deviceCredentials: ReadonlyMap<string, DeviceCredential>
+  private readonly disconnectedHeartbeats = new Map<string, number>()
   private readonly deliveryStore: DeliveryStore | undefined
   private readonly deliveryCreationEnabled: boolean
   private readonly unifiedPush: UnifiedPushAdapter | undefined
@@ -804,7 +822,7 @@ export class RemoteHub {
         }
         peer.isAlive = false
         peer.socket.ping(undefined, undefined, error => {
-          if (error === undefined) return
+          if (error == null) return
           log(`端侧心跳发送失败 device=${peer.deviceId ?? peer.id}`, error.message)
           peer.socket.terminate()
         })
@@ -831,6 +849,9 @@ export class RemoteHub {
       log(`端侧接入 id=${peer.id}`)
       socket.on('close', () => {
         this.peers.delete(peer.id)
+        if (peer.deviceId !== undefined && peer.lastPongAt !== undefined) {
+          this.disconnectedHeartbeats.set(peer.deviceId, peer.lastPongAt)
+        }
         log(`端侧断开 id=${peer.id}`)
       })
       onPeer?.(peer)
@@ -1042,13 +1063,20 @@ export class RemoteHub {
     response.end(bytes)
   }
 
-  /** 选一台可用设备。当前只支持单设备，多设备调度留待后续变更。 */
-  peer(): Peer {
-    for (const [, peer] of this.peers) {
-      if (peer.socket.readyState === 1 && peer.protocolReady
-        && peer.hostRole === 'shell' && peer.deviceId !== undefined
-        && peer.sandbox?.mode === 'bubblewrap' && peer.sandbox.available === true) return peer
+  /** Resolve an exact shell target, or the only eligible peer for single-host compatibility. */
+  peer(deviceId?: string): Peer {
+    const eligible = [...this.peers.values()].filter(peer => peer.socket.readyState === 1
+      && peer.protocolReady && peer.hostRole === 'shell' && peer.deviceId !== undefined
+      && peer.sandbox?.mode === 'bubblewrap' && peer.sandbox.available === true)
+    if (deviceId !== undefined) {
+      const selected = [...this.peers.values()].find(peer => peer.deviceId === deviceId)
+      if (selected === undefined || !eligible.includes(selected)) {
+        throw new Error(`指定执行设备 ${deviceId} 未连接、未就绪或不具备 shell 沙箱能力`)
+      }
+      return selected
     }
+    if (eligible.length === 1) return eligible[0]!
+    if (eligible.length > 1) throw new Error('存在多台可用 shell 执行设备，必须指定目标 deviceId')
     throw new Error('没有可用且沙箱已就绪的端侧 daemon 连接')
   }
 
@@ -1089,6 +1117,39 @@ export class RemoteHub {
       })
     }
     return devices
+  }
+
+  /** Return a safe point-in-time view of configured devices, including offline ones. */
+  listDeviceStatuses(): ExecutionDeviceStatus[] {
+    const peers = new Map<string, Peer>()
+    for (const peer of this.peers.values()) {
+      if (peer.deviceId !== undefined && peer.socket.readyState === 1) peers.set(peer.deviceId, peer)
+    }
+    return [...this.deviceCredentials.values()].map(device => {
+      const peer = peers.get(device.id)
+      const connected = peer !== undefined
+      const protocolReady = connected && peer.protocolReady
+      const state: ExecutionDeviceStatus['state'] = !connected ? 'offline'
+        : !protocolReady ? 'handshaking' : !peer.isAlive ? 'checking' : 'online'
+      const hostRole = device.hostRole ?? 'shell'
+      const shellEligible = state !== 'offline' && state !== 'handshaking' && hostRole === 'shell'
+        && peer?.sandbox?.mode === 'bubblewrap' && peer.sandbox.available === true
+      return {
+        id: device.id,
+        name: device.name || device.id,
+        hostRole,
+        state,
+        protocolReady: !!protocolReady,
+        shellEligible,
+        ...(peer?.platform === undefined ? {} : { platform: peer.platform }),
+        ...(peer?.protocolVersion === undefined ? {} : { protocolVersion: peer.protocolVersion }),
+        ...(peer === undefined ? {} : { connectedAt: new Date(peer.connectedAt).toISOString() }),
+        ...((peer?.lastPongAt ?? this.disconnectedHeartbeats.get(device.id)) === undefined ? {} : {
+          lastPongAt: new Date(peer?.lastPongAt ?? this.disconnectedHeartbeats.get(device.id)!).toISOString(),
+        }),
+        ...(peer?.sandbox === undefined ? {} : { sandbox: { mode: peer.sandbox.mode, available: peer.sandbox.available } }),
+      }
+    })
   }
 
   /** List capabilities only from online, protocol-ready devices. */

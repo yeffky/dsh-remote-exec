@@ -12,7 +12,7 @@ import { Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { RemoteHub } from './hub.ts'
 import type { CapabilityManifest, CapabilitySnapshot } from '../shared/capabilities.ts'
-import type { ExecutionCapabilityStatus, ExecutionDevice } from './hub.ts'
+import type { ExecutionCapabilityStatus, ExecutionDevice, ExecutionDeviceStatus } from './hub.ts'
 import type { EnvironmentGrant, ExecutionGrant } from './execution-policy.ts'
 import type { EnvironmentInvocationRequest } from './hub.ts'
 import type { CreateDeliveryInput, DeliveryRecord } from './delivery-store.ts'
@@ -169,6 +169,9 @@ export class RemoteExecHub extends Service<never> {
 
   /** List authenticated online execution devices and their safe capability summary. */
   listDevices(): ExecutionDevice[] { return this.hub.listDevices() }
+
+  /** List configured execution devices with safe connection and heartbeat status, including offline devices. */
+  listDeviceStatuses(): ExecutionDeviceStatus[] { return this.hub.listDeviceStatuses() }
 
   /** List advertised capabilities without revealing host paths or provider secrets. */
   listCapabilities(deviceId?: string): ExecutionCapabilityStatus[] {

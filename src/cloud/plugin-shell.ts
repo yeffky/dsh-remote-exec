@@ -127,6 +127,12 @@ export function apply(ctx: Context, config: ConfigType): void {
     maxTimeoutMs: config.maxTimeoutMs,
     maxOutputBytes: config.maxOutputBytes,
     graceMs: config.graceMs,
+    executionDeviceForSession: sessionId => {
+      try {
+        const orchestrator = ctx.get('orchestrator') as { executionDeviceId?: (id: string) => string | undefined } | undefined
+        return orchestrator?.executionDeviceId?.(sessionId)
+      } catch { return undefined }
+    },
     authorize: async (request) => {
       const policy = remoteHub.authorizationSnapshot()
       const decision = decideExecutionAuthorization(
