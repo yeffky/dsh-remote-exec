@@ -1,0 +1,748 @@
+diff --git a/src/app/api.ts b/src/app/api.ts
+index bc71d62..3c905e5 100644
+--- a/src/app/api.ts
++++ b/src/app/api.ts
+@@ -2,6 +2,7 @@
+ import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+ import type { PromptConfig, Prompts } from './prompts.ts'
+ import type { PromptsView, StateView, TicketPageView } from './http.ts'
++import type { ExecutionCapabilityManifestView, ExecutionDevicesView } from './execution-devices.ts'
+ import type { HistoryView } from './settings-history.ts'
+ import type { OverviewView } from './views/overview.ts'
+ import type { SettingsView } from './views/settings.ts'
+@@ -19,6 +20,8 @@ type Delivery = 'injected' | 'pending'
+ 
+ export interface Api {
+   'GET state': { response: StateView }
++  'GET devices': { response: ExecutionDevicesView }
++  'GET devices/:id/capabilities/:provider/:capability': { query: { snapshotId: string }; response: ExecutionCapabilityManifestView }
+   'GET overview': { response: OverviewView }
+   'GET search': { query: { q: string }; response: SearchView }
+   'GET sources': { response: SourceStatusView[] }
+diff --git a/src/app/execution-devices.ts b/src/app/execution-devices.ts
+new file mode 100644
+index 0000000..6c4ed63
+--- /dev/null
++++ b/src/app/execution-devices.ts
+@@ -0,0 +1,65 @@
++/** Safe device status fields shared by the Hub, management HTTP route, and web panel. */
++export type DeviceConnectionState = 'offline' | 'handshaking' | 'online' | 'checking'
++export type CapabilityHealth = 'ready' | 'degraded' | 'blocked' | 'unavailable' | 'expired' | 'unknown'
++
++export interface ExecutionCapabilitySummary {
++  readonly provider: string
++  readonly capability: string
++  readonly version: string
++  readonly status: CapabilityHealth
++  readonly operations: readonly string[]
++  readonly inputKinds: readonly string[]
++  readonly outputKinds: readonly string[]
++  readonly snapshotId: string
++  readonly updatedAt: string
++  readonly expiresAt: string
++  readonly reason?: string
++}
++
++export interface CapabilityOperationView {
++  readonly id: string
++  readonly version: string
++  readonly input: string
++  readonly output: string
++  readonly idempotent: boolean
++  readonly cancellable: boolean
++  readonly sideEffects: readonly string[]
++  readonly approval: 'none' | 'local' | 'user'
++  readonly limits: { readonly timeoutMs: number; readonly maxInputBytes: number; readonly maxOutputBytes: number; readonly maxArtifactBytes?: number }
++}
++
++export interface ExecutionCapabilityManifestView {
++  readonly provider: string
++  readonly capability: string
++  readonly version: string
++  readonly snapshotId: string
++  readonly status: CapabilityHealth
++  readonly operations: readonly CapabilityOperationView[]
++  readonly updatedAt: string
++  readonly expiresAt: string
++  readonly reason?: string
++}
++
++export interface ExecutionDeviceStatus {
++  readonly id: string
++  readonly name: string
++  readonly hostRole: 'shell' | 'typed' | 'mobile'
++  readonly state: DeviceConnectionState
++  readonly protocolReady: boolean
++  readonly shellEligible: boolean
++  readonly platform?: string
++  readonly protocolVersion?: number
++  readonly connectedAt?: string
++  readonly lastPongAt?: string
++  readonly sandbox?: { readonly mode: string; readonly available: boolean }
++  /** Current summaries only; offline devices intentionally carry no capability snapshot. */
++  readonly capabilities?: readonly ExecutionCapabilitySummary[]
++}
++
++export interface ExecutionDevicesView {
++  readonly available: boolean
++  /** False when connected devices are available but the Hub cannot report offline configured devices. */
++  readonly complete: boolean
++  readonly observedAt: string
++  readonly items: readonly ExecutionDeviceStatus[]
++}
+diff --git a/src/app/http.ts b/src/app/http.ts
+index 13c0115..038d81e 100644
+--- a/src/app/http.ts
++++ b/src/app/http.ts
+@@ -21,6 +21,7 @@ import type { Store } from './store.ts'
+ import type { TextCache } from './cache.ts'
+ import type { LinkTarget, ViewHost } from './views/records.ts'
+ import type { Variable } from './execution-environment.ts'
++import type { ExecutionCapabilityManifestView, ExecutionDevicesView } from './execution-devices.ts'
+ import { policyHistory } from './settings-history.ts'
+ import { overview } from './views/overview.ts'
+ import { settingsView } from './views/settings.ts'
+@@ -39,6 +40,8 @@ export interface HttpHost {
+   readonly engine: EngineForPeople
+   readonly executor: Pick<DshExecutor, 'activeCount'>
+   readonly health: Record<string, Health>
++  readonly executionDevices: () => ExecutionDevicesView
++  readonly executionCapabilityManifest: (deviceId: string, provider: string, capability: string, snapshotId: string) => Promise<ExecutionCapabilityManifestView>
+   readonly machine: Machine
+   readonly masterId: string
+   /** Resolves once startup finishes or setup determines what is still missing. */
+@@ -154,6 +157,11 @@ function routes(runtime: HttpHost): Routes {
+   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
+   return {
+     'GET state': () => stateView(runtime),
++    'GET devices': () => runtime.executionDevices(),
++    'GET devices/:id/capabilities/:provider/:capability': ({ params, query }) => {
++      if (!query.snapshotId) throw new RouteError(400, 'Capability snapshot is required')
++      return runtime.executionCapabilityManifest(params.id, params.provider, params.capability, query.snapshotId)
++    },
+     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
+       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
+     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),
+diff --git a/src/app/runtime.ts b/src/app/runtime.ts
+index a8cfe52..2b06317 100644
+--- a/src/app/runtime.ts
++++ b/src/app/runtime.ts
+@@ -20,7 +20,9 @@ import { Commands } from '../infra/commands.ts'
+ import type { Deployment, Machine } from '../deployment.ts'
+ import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
+ import type { SetupProblem } from '../setup.ts'
+-import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
++import type { ExecutionCapabilityManifestView, ExecutionCapabilitySummary, ExecutionDevicesView, ExecutionDeviceStatus }
++  from './execution-devices.ts'
++import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+ import { ticketCard } from './cards.ts'
+ import { MasterAssessor } from './assessment.ts'
+ import { KV } from '../kv.ts'
+@@ -48,7 +50,7 @@ import { mainTools, type MainToolsHost } from './tools/main.ts'
+ import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
+ 
+ // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
+-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
++declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & { executionDeviceId(sessionId: string): string | undefined } } }
+ const now = (): string => new Date().toISOString()
+ 
+ /**
+@@ -74,6 +76,145 @@ export class Runtime extends Service implements SourceHost {
+   private readonly board = new HealthBoard()
+   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
+   readonly masterId: string
++  private readonly hostContext: Context
++  /** The trusted shell runtime resolves this from the durable Ticket, never from model-controlled shell arguments. */
++  executionDeviceId(sessionId: string): string | undefined {
++    const ticketId = ticketOfSession(sessionId)
++    return ticketId ? this.store.tickets.get(ticketId)?.execution?.deviceId : undefined
++  }
++  /** Safe inventory from the dsh-remote-exec Hub, when that optional infrastructure is loaded. */
++  executionDevices(): readonly import('./tools/main.ts').ExecutionDevice[] {
++    try {
++      const context = this.hostContext as unknown as { remoteExecHub?: { listDevices?: () => import('./tools/main.ts').ExecutionDevice[] }; get?: (name: string) => unknown }
++      const service = context.remoteExecHub ?? context.get?.('remoteExecHub') as typeof context.remoteExecHub
++      return service?.listDevices?.() ?? []
++    } catch { return [] }
++  }
++  /** Safe status snapshot for the management panel; never forwards Hub credentials or raw peer objects. */
++  executionDeviceStatuses(): ExecutionDevicesView {
++    const observedAt = new Date().toISOString()
++    const context = this.hostContext as unknown as {
++      remoteExecHub?: { listDeviceStatuses?: () => unknown; listDevices?: () => unknown; listCapabilities?: (deviceId?: string) => unknown }
++      get?: (name: string) => unknown
++    }
++    const service = context.remoteExecHub ?? context.get?.('remoteExecHub') as typeof context.remoteExecHub
++    if (!service) return { available: false, complete: false, observedAt, items: [] }
++    try {
++      const rawStatuses = service.listDeviceStatuses?.()
++      const complete = Array.isArray(rawStatuses)
++      const rawItems = complete ? rawStatuses : service.listDevices?.()
++      if (!Array.isArray(rawItems)) return { available: true, complete, observedAt, items: [] }
++      const rawCapabilities = service.listCapabilities?.()
++      const capabilitiesByDevice = new Map<string, ExecutionCapabilitySummary[]>()
++      if (Array.isArray(rawCapabilities)) for (const value of rawCapabilities) {
++        if (!value || typeof value !== 'object') continue
++        const capability = value as Record<string, unknown>
++        if (typeof capability.deviceId !== 'string' || typeof capability.provider !== 'string'
++          || typeof capability.capability !== 'string' || typeof capability.version !== 'string'
++          || typeof capability.snapshotId !== 'string' || typeof capability.updatedAt !== 'string'
++          || typeof capability.expiresAt !== 'string'
++          || !['ready', 'degraded', 'blocked', 'unavailable', 'expired', 'unknown'].includes(String(capability.status))) continue
++        const summary: ExecutionCapabilitySummary = {
++          provider: capability.provider,
++          capability: capability.capability,
++          version: capability.version,
++          status: capability.status as ExecutionCapabilitySummary['status'],
++          operations: Array.isArray(capability.operations) ? capability.operations.filter((item): item is string => typeof item === 'string') : [],
++          inputKinds: Array.isArray(capability.inputKinds) ? capability.inputKinds.filter((item): item is string => typeof item === 'string') : [],
++          outputKinds: Array.isArray(capability.outputKinds) ? capability.outputKinds.filter((item): item is string => typeof item === 'string') : [],
++          snapshotId: capability.snapshotId,
++          updatedAt: capability.updatedAt,
++          expiresAt: capability.expiresAt,
++          ...(typeof capability.reason === 'string' && /^[a-z0-9][a-z0-9._:-]{0,255}$/.test(capability.reason)
++            ? { reason: capability.reason } : {}),
++        }
++        const list = capabilitiesByDevice.get(capability.deviceId) ?? []
++        list.push(summary)
++        capabilitiesByDevice.set(capability.deviceId, list)
++      }
++      const items: ExecutionDeviceStatus[] = rawItems.flatMap(value => {
++        if (!value || typeof value !== 'object') return []
++        const item = value as Record<string, unknown>
++        if (typeof item.id !== 'string' || typeof item.name !== 'string') return []
++        const hostRole = item.hostRole === 'typed' || item.hostRole === 'mobile' ? item.hostRole : 'shell'
++        const sandboxValue = item.sandbox && typeof item.sandbox === 'object' ? item.sandbox as Record<string, unknown> : undefined
++        const sandbox = sandboxValue && typeof sandboxValue.mode === 'string' && typeof sandboxValue.available === 'boolean'
++          ? { mode: sandboxValue.mode, available: sandboxValue.available } : undefined
++        const state = complete && ['offline', 'handshaking', 'online', 'checking'].includes(String(item.state))
++          ? item.state as ExecutionDeviceStatus['state'] : 'online'
++        const protocolReady = complete ? item.protocolReady === true : true
++        const shellEligible = complete ? item.shellEligible === true
++          : hostRole === 'shell' && sandbox?.mode === 'bubblewrap' && sandbox.available
++        return [{
++          id: item.id,
++          name: item.name,
++          hostRole,
++          state,
++          protocolReady,
++          shellEligible,
++          ...(typeof item.platform === 'string' ? { platform: item.platform } : {}),
++          ...(typeof item.protocolVersion === 'number' ? { protocolVersion: item.protocolVersion } : {}),
++          ...(typeof item.connectedAt === 'string' ? { connectedAt: item.connectedAt } : {}),
++          ...(typeof item.lastPongAt === 'string' ? { lastPongAt: item.lastPongAt } : {}),
++          ...(sandbox ? { sandbox } : {}),
++          ...(state === 'offline' ? {} : { capabilities: capabilitiesByDevice.get(item.id) ?? [] }),
++        }]
++      })
++      return { available: true, complete, observedAt, items }
++    } catch { return { available: true, complete: false, observedAt, items: [] } }
++  }
++  /** Reads one allowlisted manifest for the exact device snapshot selected by the operator. */
++  async executionCapabilityManifest(deviceId: string, provider: string, capability: string, snapshotId: string): Promise<ExecutionCapabilityManifestView> {
++    if (!snapshotId) throw new Error('Capability snapshot is required')
++    const context = this.hostContext as unknown as {
++      remoteExecHub?: { getCapabilityManifest?: (deviceId: string, provider: string, capability: string, snapshotId: string) => Promise<unknown> }
++      get?: (name: string) => unknown
++    }
++    const service = context.remoteExecHub ?? context.get?.('remoteExecHub') as typeof context.remoteExecHub
++    const raw = await service?.getCapabilityManifest?.(deviceId, provider, capability, snapshotId)
++    if (!raw || typeof raw !== 'object') throw new Error('Capability manifest is unavailable')
++    const manifest = raw as Record<string, unknown>
++    if (typeof manifest.provider !== 'string' || typeof manifest.id !== 'string' || typeof manifest.version !== 'string'
++      || manifest.snapshotId !== snapshotId || typeof manifest.updatedAt !== 'string' || typeof manifest.expiresAt !== 'string'
++      || !['ready', 'degraded', 'blocked', 'unavailable', 'expired', 'unknown'].includes(String(manifest.status))
++      || !Array.isArray(manifest.operations)) throw new Error('Capability manifest is invalid')
++    const operations = manifest.operations.flatMap(value => {
++      if (!value || typeof value !== 'object') return []
++      const operation = value as Record<string, unknown>
++      const limits = operation.limits && typeof operation.limits === 'object' ? operation.limits as Record<string, unknown> : undefined
++      if (typeof operation.id !== 'string' || typeof operation.version !== 'string' || typeof operation.input !== 'string'
++        || typeof operation.output !== 'string' || typeof operation.idempotent !== 'boolean'
++        || typeof operation.cancellable !== 'boolean' || !['none', 'local', 'user'].includes(String(operation.approval))
++        || !limits || !Number.isFinite(limits.timeoutMs) || !Number.isFinite(limits.maxInputBytes)
++        || !Number.isFinite(limits.maxOutputBytes)) return []
++      return [{
++        id: operation.id, version: operation.version, input: operation.input, output: operation.output,
++        idempotent: operation.idempotent, cancellable: operation.cancellable,
++        sideEffects: Array.isArray(operation.sideEffects) ? operation.sideEffects.filter((item): item is string => typeof item === 'string') : [],
++        approval: operation.approval as 'none' | 'local' | 'user',
++        limits: {
++          timeoutMs: limits.timeoutMs as number, maxInputBytes: limits.maxInputBytes as number,
++          maxOutputBytes: limits.maxOutputBytes as number,
++          ...(Number.isFinite(limits.maxArtifactBytes) ? { maxArtifactBytes: limits.maxArtifactBytes as number } : {}),
++        },
++      }]
++    })
++    return {
++      provider: manifest.provider, capability: manifest.id, version: manifest.version, snapshotId,
++      status: manifest.status as ExecutionCapabilityManifestView['status'], operations,
++      updatedAt: manifest.updatedAt, expiresAt: manifest.expiresAt,
++      ...(typeof manifest.reason === 'string' && /^[a-z0-9][a-z0-9._:-]{0,255}$/.test(manifest.reason)
++        ? { reason: manifest.reason } : {}),
++    }
++  }
++  /** Resolves the Router's choice against the live eligible inventory. False means ambiguous, null means stale or ineligible. */
++  executionDevice(requested?: string): string | null | false | undefined {
++    const eligible = this.executionDevices().filter(device => device.hostRole === 'shell'
++      && device.sandbox?.mode === 'bubblewrap' && device.sandbox.available === true)
++    if (requested !== undefined) return eligible.some(device => device.id === requested) ? requested : null
++    if (eligible.length > 1) return false
++    return eligible[0]?.id
++  }
+   private readonly sourceLinks = new TextCache(200_000)
+   private readonly stopped = new AbortController()
+   private readonly disposers: (() => void)[] = []
+@@ -86,6 +227,7 @@ export class Runtime extends Service implements SourceHost {
+   private quiet = 0
+   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
+     super(ctx, 'orchestrator')
++    this.hostContext = ctx
+     const runtime = this
+     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
+     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
+@@ -130,6 +272,7 @@ export class Runtime extends Service implements SourceHost {
+         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
+         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
++        executionDevice: requested => this.executionDevice(requested),
+         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
+       const { assessor, executor } = this
+@@ -160,6 +303,8 @@ export class Runtime extends Service implements SourceHost {
+         get deployment() { return setup.deployment }, configured: () => setup.configured(),
+         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
+       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
++        executionDevices: () => this.executionDevices(),
++        executionDevice: requested => this.executionDevice(requested),
+         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
+         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
+         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
+@@ -219,7 +364,10 @@ export class Runtime extends Service implements SourceHost {
+   private httpHost(): HttpHost {
+     const runtime = this
+     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
+-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
++    return { store, sources, prompts, sessions, settings, engine, executor, health, executionDevices: () => runtime.executionDeviceStatuses(),
++      executionCapabilityManifest: (deviceId, provider, capability, snapshotId) =>
++        runtime.executionCapabilityManifest(deviceId, provider, capability, snapshotId),
++      machine, masterId, ready, sourceLinks,
+       get deployment() { return setup.deployment },
+       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
+       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
+diff --git a/src/client/api.ts b/src/client/api.ts
+index f58f44e..ccc906d 100644
+--- a/src/client/api.ts
++++ b/src/client/api.ts
+@@ -123,6 +123,7 @@ export type Settings = { [B in keyof SettingsView['blocks']]: SettingsView['bloc
+ export type SourceView = SettingsView['sources'][number]
+ export type SourceStatusRow = ApiResponse<'GET sources'>[number]
+ export type TicketRow = ApiResponse<'GET tickets'>['items'][number]
++export type CapabilityManifestView = ApiResponse<'GET devices/:id/capabilities/:provider/:capability'>
+ export type TicketPageView = ApiResponse<'GET tickets/:id'>
+ export type ThreadRow = ApiResponse<'GET threads'>['items'][number]
+ export type ThreadPageView = ApiResponse<'GET threads/:key'>
+diff --git a/src/client/app.tsx b/src/client/app.tsx
+index 3263005..37de866 100644
+--- a/src/client/app.tsx
++++ b/src/client/app.tsx
+@@ -4,6 +4,7 @@ import type { SearchView } from './api.ts'
+ import { Button, Dot, Icon, Input, Modal, SegmentedTabs } from './controls.tsx'
+ import type { DeploymentForm } from './deployment.tsx'
+ import { EvalStatus } from './eval.tsx'
++import { ExecutionDevicesPage } from './devices.tsx'
+ import { ExecutionStatus } from './execution.tsx'
+ import { ticketMark } from './marks.ts'
+ import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './locales.ts'
+@@ -154,6 +155,7 @@ function Pages({ route, openTab, deploymentForm }: { route: Route; openTab: (tab
+         paused={!!state?.paused} />
+       case 'execution': return route.id !== undefined ? <TicketPage key={route.id} id={route.id} />
+         : state ? <ExecutionStatus filter={route.query?.filter ?? 'open'} state={state} reload={reload} /> : waiting
++      case 'devices': return <ExecutionDevicesPage />
+       case 'settings': return state ? <SettingsPage key={state.masterId} group={route.query.group} query={route.query} state={state}
+         deploymentForm={deploymentForm} /> : waiting
+     }
+diff --git a/src/client/client.css b/src/client/client.css
+index 7a1bf77..7aecc64 100644
+--- a/src/client/client.css
++++ b/src/client/client.css
+@@ -338,6 +338,61 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
+ .dt-row-meta.dt-line { flex-wrap: nowrap; }
+ .dt-line-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+ .dt-error-text { color: var(--dsw-alias-state-error-primary); }
++.dt-device-summary { justify-content: space-between; margin: 12px 0; }
++.dt-device-table-wrap { max-width: 100%; overflow-x: auto; }
++.dt-device-table { min-width: 720px; }
++.dt-device-name { display: block; color: var(--dsw-alias-label-primary); font-weight: 500; }
++.dt-device-secondary { display: block; margin-top: 2px; color: var(--dsw-alias-label-caption); font-size: 11px; line-height: 16px; }
++.dt-device-table .dt-tag { white-space: normal; }
++.dt-device-layout { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(0, 1.5fr); align-items: start; gap: 16px; margin-top: 12px; }
++.dt-device-workbench { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 1.2fr); align-items: start; gap: 16px; margin-top: 12px; }
++.dt-device-column { min-width: 0; }
++.dt-device-column-title { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 8px; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; font-weight: 600; }
++.dt-device-column-title span { color: var(--dsw-alias-label-caption); font-size: 12px; font-weight: 400; font-variant-numeric: tabular-nums; }
++.dt-device-list { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: .5px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-layer-1, transparent); }
++.dt-device-option { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; width: 100%; padding: 14px; border: 0; border-bottom: .5px solid var(--dsw-alias-border-l2); background: transparent; color: var(--dsw-alias-label-primary); text-align: left; cursor: pointer; }
++.dt-device-option:last-child { border-bottom: 0; }
++.dt-device-option:hover { background: var(--dsw-alias-interactive-bg-hover); }
++.dt-device-option[aria-pressed='true'] { background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-interactive-bg-hover)); }
++.dt-device-option:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
++.dt-device-option-copy { min-width: 0; }
++.dt-device-option .dt-tag { flex: none; }
++.dt-capability-list { display: flex; flex-direction: column; min-width: 0; }
++.dt-capability-option { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; width: 100%; padding: 12px 10px; border: 0; border-bottom: .5px solid var(--dsw-alias-border-l2); border-radius: 8px; background: transparent; color: var(--dsw-alias-label-primary); text-align: left; cursor: pointer; }
++.dt-capability-option:hover, .dt-capability-option[aria-pressed='true'] { background: var(--dsw-alias-interactive-bg-hover); }
++.dt-capability-option:focus-visible, .dt-capability-operation-button:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
++.dt-capability-option .dt-tag { flex: none; }
++.dt-device-capability-modal { width: min(760px, calc(100vw - 32px)); max-height: min(82vh, 900px); overflow: auto; }
++.dt-capability-operations-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 20px 0 8px; color: var(--dsw-alias-label-secondary); font-size: 13px; }
++.dt-capability-operations-head span { color: var(--dsw-alias-label-caption); font-size: 12px; }
++.dt-capability-operation { border-bottom: .5px solid var(--dsw-alias-border-l2); }
++.dt-capability-operation-button { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 10px 4px; border: 0; background: transparent; color: var(--dsw-alias-label-primary); text-align: left; cursor: pointer; }
++.dt-capability-operation-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
++.dt-capability-operation-copy strong { overflow-wrap: anywhere; font-size: 13px; font-weight: 500; }
++.dt-capability-operation-copy span { color: var(--dsw-alias-label-caption); font-size: 12px; }
++.dt-capability-operation-details { display: grid; grid-template-columns: minmax(90px, .6fr) minmax(0, 1.4fr); gap: 6px 12px; margin: 0; padding: 4px 4px 12px; font-size: 12px; line-height: 18px; }
++.dt-capability-operation-details dt { color: var(--dsw-alias-label-caption); }
++.dt-capability-operation-details dd { min-width: 0; margin: 0; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
++.dt-device-detail { min-width: 0; padding: 18px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-layer-1, transparent); }
++.dt-device-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding-bottom: 16px; border-bottom: .5px solid var(--dsw-alias-border-l2); }
++.dt-capability-detail-head { margin-top: 18px; padding-top: 16px; border-top: .5px solid var(--dsw-alias-border-l2); }
++.dt-device-detail-copy { min-width: 0; }
++.dt-device-detail h3 { margin: 0; color: var(--dsw-alias-label-primary); font-size: 16px; font-weight: 600; }
++.dt-device-detail-tags { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
++.dt-device-details { display: grid; grid-template-columns: minmax(110px, .7fr) minmax(0, 1.3fr); gap: 12px 18px; margin: 16px 0 0; font-size: 13px; line-height: 20px; }
++.dt-device-details dt { color: var(--dsw-alias-label-caption); }
++.dt-device-details dd { min-width: 0; margin: 0; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
++.dt-device-detail-note { margin: 18px 0 0; color: var(--dsw-alias-label-caption); font-size: 12px; line-height: 18px; }
++@media (max-width: 680px) {
++  .dt-device-layout { grid-template-columns: 1fr; }
++  .dt-device-detail-head { flex-direction: column; }
++  .dt-device-detail-tags { justify-content: flex-start; }
++}
++@container (max-width: 640px) {
++  .dt-device-workbench { grid-template-columns: 1fr; }
++  .dt-device-column-title { min-height: 24px; }
++  .dt-capability-operation-details { grid-template-columns: 1fr; gap: 2px; }
++}
+ .dt-stage { display: inline-flex; align-items: flex-start; gap: 5px; font-size: 12px; line-height: 18px; font-weight: 500; color: var(--dsw-alias-label-secondary); }
+ .dt-stage svg { flex: none; margin-top: 2px; }
+ .dt-stage[data-state='warning'] { color: var(--dsw-alias-state-warn-primary); }
+diff --git a/src/client/devices.tsx b/src/client/devices.tsx
+new file mode 100644
+index 0000000..1b16466
+--- /dev/null
++++ b/src/client/devices.tsx
+@@ -0,0 +1,215 @@
++/** Read-only workbench for execution devices and their declared capabilities. */
++import { useEffect, useState } from 'react'
++import type { CapabilityOperationView, ExecutionCapabilitySummary, ExecutionDeviceStatus } from '../app/execution-devices.ts'
++import { Button, Icon, Modal, Pill, Tag } from './controls.tsx'
++import { usePoll, type CapabilityManifestView } from './api.ts'
++import { usePanel } from './provider.tsx'
++import { when } from './text.ts'
++import { Hint, LoadState, Section } from './widgets.tsx'
++import type { DshSuperagentKey } from './locales.ts'
++
++type Filter = 'all' | 'online' | 'offline'
++type ManifestState = { loading: boolean; data?: CapabilityManifestView; error?: Error }
++const isOnline = (state: string) => state === 'online' || state === 'checking'
++const capabilityKey = (item: ExecutionCapabilitySummary) => `${item.provider}/${item.capability}`
++const stateTone = (state: string) => state === 'online' || state === 'ready' ? 'success'
++  : state === 'checking' || state === 'degraded' || state === 'handshaking' ? 'warning'
++    : state === 'expired' || state === 'blocked' || state === 'unavailable' ? 'danger' : 'quiet'
++const byteCount = (value: number) => value >= 1_048_576 ? `${(value / 1_048_576).toFixed(1)} MiB`
++  : value >= 1024 ? `${Math.round(value / 1024)} KiB` : `${value} B`
++
++export function ExecutionDevicesPage() {
++  const { t, call } = usePanel()
++  const [filter, setFilter] = useState<Filter>('all')
++  const [selectedId, setSelectedId] = useState<string>()
++  const [selectedCapability, setSelectedCapability] = useState<string>()
++  const [detailsOpen, setDetailsOpen] = useState(false)
++  const [expandedOperation, setExpandedOperation] = useState<string>()
++  const [manifestState, setManifestState] = useState<ManifestState>({ loading: false })
++  const { data, error, reload } = usePoll(() => call('GET devices'), [call], 5000)
++  const items = data?.items ?? []
++  const online = items.filter(item => isOnline(item.state)).length
++  const eligible = items.filter(item => item.shellEligible).length
++  const shown = items.filter(item => filter === 'all' || (filter === 'online' ? isOnline(item.state) : item.state === 'offline'))
++  const selected = shown.find(item => item.id === selectedId) ?? shown[0]
++  const capabilities = selected && isOnline(selected.state) && selected.protocolReady ? selected.capabilities ?? [] : []
++  const capabilityIdentity = capabilities.map(capabilityKey).join('|')
++  const currentCapability = capabilities.find(item => capabilityKey(item) === selectedCapability) ?? capabilities[0]
++  const stateText = (state: string) => t(`deviceState.${state}` as DshSuperagentKey)
++  const capabilityText = (state: string) => t(`capabilityState.${state}` as DshSuperagentKey)
++  const stateOf = (item: ExecutionDeviceStatus) => {
++    if (item.shellEligible) return t('deviceShellEligible')
++    if (item.state === 'offline') return t('deviceShellOffline')
++    if (!item.protocolReady) return t('deviceShellHandshake')
++    if (item.hostRole !== 'shell') return t('deviceShellRole')
++    return t('deviceShellSandbox')
++  }
++  const platformText = (platform: string | undefined) => platform === 'win32' ? t('devicePlatformWindows')
++    : platform === 'darwin' ? t('devicePlatformMacos')
++      : platform === 'linux' ? t('devicePlatformLinux') : platform ?? t('deviceUnknown')
++  const sandboxText = (item: ExecutionDeviceStatus) => item.sandbox
++    ? `${item.sandbox.mode} · ${item.sandbox.available ? t('deviceSandboxAvailable') : t('deviceSandboxUnavailable')}`
++    : t('deviceDetailNoReport')
++  const selectCapability = (item: ExecutionCapabilitySummary) => {
++    setSelectedCapability(capabilityKey(item))
++    setExpandedOperation(undefined)
++    setDetailsOpen(true)
++  }
++
++  useEffect(() => {
++    if (!capabilities.some(item => capabilityKey(item) === selectedCapability)) {
++      setSelectedCapability(capabilities[0] ? capabilityKey(capabilities[0]) : undefined)
++      setExpandedOperation(undefined)
++    }
++  }, [selected?.id, capabilityIdentity, selectedCapability])
++
++  useEffect(() => {
++    if (!detailsOpen || !selected || !currentCapability || !isOnline(selected.state) || !selected.protocolReady
++      || currentCapability.status === 'expired') {
++      setManifestState({ loading: false })
++      return
++    }
++    let active = true
++    setManifestState({ loading: true })
++    call('GET devices/:id/capabilities/:provider/:capability', {
++      id: selected.id, provider: currentCapability.provider, capability: currentCapability.capability,
++      query: { snapshotId: currentCapability.snapshotId },
++    }).then(value => { if (active) setManifestState({ loading: false, data: value }) }, failure => {
++      if (active) setManifestState({ loading: false, error: failure instanceof Error ? failure : new Error(String(failure)) })
++    })
++    return () => { active = false }
++  }, [call, detailsOpen, selected?.id, selected?.state, selected?.protocolReady, currentCapability?.provider, currentCapability?.capability,
++    currentCapability?.snapshotId, currentCapability?.status])
++
++  const operation = (item: CapabilityOperationView, index: number) => {
++    const id = `${item.id}:${index}`
++    const open = expandedOperation === id
++    return <div className="dt-capability-operation" key={id}>
++      <button type="button" className="dt-capability-operation-button" aria-expanded={open}
++        onClick={() => setExpandedOperation(open ? undefined : id)}>
++        <span className="dt-capability-operation-copy"><strong className="dt-mono">{item.id}</strong>
++          <span>{item.input} → {item.output} · v{item.version}</span></span>
++        <Icon name={open ? 'chevron-up' : 'chevron-down'} size={16} />
++      </button>
++      {open && <dl className="dt-capability-operation-details">
++        <dt>{t('capabilityEffects')}</dt><dd>{item.sideEffects.length ? item.sideEffects.join(' · ') : t('capabilityNoEffects')}</dd>
++        <dt>{t('capabilityApproval')}</dt><dd>{t(`capabilityApproval.${item.approval}` as DshSuperagentKey)}</dd>
++        <dt>{t('capabilityIdempotent')}</dt><dd>{t(item.idempotent ? 'yes' : 'no')}</dd>
++        <dt>{t('capabilityCancellable')}</dt><dd>{t(item.cancellable ? 'yes' : 'no')}</dd>
++        <dt>{t('capabilityLimits')}</dt><dd>{t('capabilityLimitsValue', { timeout: Math.ceil(item.limits.timeoutMs / 1000),
++          input: byteCount(item.limits.maxInputBytes), output: byteCount(item.limits.maxOutputBytes),
++          artifact: item.limits.maxArtifactBytes ? byteCount(item.limits.maxArtifactBytes) : t('notApplicable') })}</dd>
++      </dl>}
++    </div>
++  }
++
++  return <>
++    <div className="dt-status-head">
++      <h2 className="dt-status-title">{t('tab.devices')}</h2>
++      <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />}
++        onClick={() => { void reload() }}>{t('refresh')}</Button>
++    </div>
++    <Hint>{t('devicesIntro')}</Hint>
++    <div className="dt-row-meta dt-device-summary" aria-live="polite">
++      <strong>{t('devicesSummary', { online, eligible, total: items.length })}</strong>
++      {data && <span>{t('devicesUpdated', { time: when(data.observedAt, t('lang')) })}</span>}
++    </div>
++    {!data?.available && !error && <Hint>{t('devicesHubUnavailable')}</Hint>}
++    {data?.available && !data.complete && <Hint>{t('devicesPartialInventory')}</Hint>}
++    <LoadState error={error} loading={!data} />
++    {data?.available && !error && shown.length > 0 && <Section title={t('devicesListTitle')}>
++      <div className="dt-filters" role="group" aria-label={t('devicesFilterLabel')}>
++        {(['all', 'online', 'offline'] as const).map(value => <Pill key={value} active={filter === value}
++          onClick={() => setFilter(value)}>{t(`devicesFilter.${value}` as DshSuperagentKey)} ({value === 'all'
++            ? items.length : value === 'online' ? online : items.length - online})</Pill>)}
++      </div>
++          <div className="dt-device-workbench">
++        <section className="dt-device-column" aria-label={t('devicesListTitle')}>
++          <h3 className="dt-device-column-title">{t('devicesListTitle')} <span>{shown.length}</span></h3>
++          <div className="dt-device-list">
++            {shown.map(item => <button key={item.id} type="button" className="dt-device-option"
++              aria-pressed={selected?.id === item.id} onClick={() => { setSelectedId(item.id); setExpandedOperation(undefined); setDetailsOpen(false) }}>
++              <span className="dt-device-option-copy">
++                <strong className="dt-device-name">{item.name}</strong>
++                <span className="dt-device-secondary dt-mono">{item.id}</span>
++                <span className="dt-device-secondary">{platformText(item.platform)} · {item.hostRole}</span>
++                <span className="dt-device-secondary">{item.protocolReady ? t('deviceHandshakeComplete') : t('deviceHandshakePending')}
++                  {' · '}{item.protocolVersion ? `v${item.protocolVersion}` : t('deviceUnknown')}</span>
++                <span className="dt-device-secondary">{t('deviceDetailHeartbeat')}: {item.lastPongAt ? when(item.lastPongAt, t('lang')) : t('deviceNoHeartbeat')}</span>
++                <span className="dt-device-secondary">{stateOf(item)} · {sandboxText(item)}</span>
++              </span>
++              <Tag tone={stateTone(item.state)}>{stateText(item.state)}</Tag>
++            </button>)}
++          </div>
++        </section>
++        <section className="dt-device-column" aria-label={t('capabilitiesTitle')}>
++          <h3 className="dt-device-column-title">{t('capabilitiesTitle')} <span>{capabilities.length}</span></h3>
++          {selected && !isOnline(selected.state) && <Hint>{t('capabilityOffline')}</Hint>}
++          {selected && isOnline(selected.state) && !selected.protocolReady && <Hint>{t('capabilityHandshake')}</Hint>}
++          {selected && isOnline(selected.state) && selected.protocolReady && capabilities.length === 0 &&
++            <Hint>{t(selected.hostRole === 'shell' ? 'capabilityNoneShell' : 'capabilityNone')}</Hint>}
++          <div className="dt-capability-list">
++            {capabilities.map(item => <button key={capabilityKey(item)} type="button" className="dt-capability-option"
++              aria-pressed={capabilityKey(currentCapability ?? item) === capabilityKey(item)} onClick={() => selectCapability(item)}>
++              <span className="dt-device-option-copy">
++                <strong className="dt-device-name">{item.capability}</strong>
++                <span className="dt-device-secondary dt-mono">{item.provider}</span>
++                <span className="dt-device-secondary">v{item.version} · {t('capabilityOperationCount', { count: item.operations.length })}</span>
++              </span>
++              <Tag tone={stateTone(item.status)}>{capabilityText(item.status)}</Tag>
++            </button>)}
++          </div>
++        </section>
++        <section className="dt-device-column" aria-label={t('capabilitiesTitle')}>
++          <h3 className="dt-device-column-title">{t('capabilitiesTitle')} <span>{capabilities.length}</span></h3>
++          {selected && !isOnline(selected.state) && <Hint>{t('capabilityOffline')}</Hint>}
++          {selected && isOnline(selected.state) && !selected.protocolReady && <Hint>{t('capabilityHandshake')}</Hint>}
++          {selected && isOnline(selected.state) && selected.protocolReady && capabilities.length === 0 &&
++            <Hint>{t(selected.hostRole === 'shell' ? 'capabilityNoneShell' : 'capabilityNone')}</Hint>}
++          {capabilities.length > 0 && <Hint>{t('capabilityReadOnly')}</Hint>}
++          <div className="dt-capability-list">
++            {capabilities.map(item => <button key={capabilityKey(item)} type="button" className="dt-capability-option"
++              aria-label={`${item.provider}/${item.capability}: ${t('capabilityDetailsTitle')}`}
++              onClick={() => selectCapability(item)}>
++              <span className="dt-device-option-copy">
++                <strong className="dt-device-name">{item.capability}</strong>
++                <span className="dt-device-secondary dt-mono">{item.provider}</span>
++                <span className="dt-device-secondary">v{item.version} · {t('capabilityOperationCount', { count: item.operations.length })}</span>
++              </span>
++              <Tag tone={stateTone(item.status)}>{capabilityText(item.status)}</Tag>
++            </button>)}
++          </div>
++        </section>
++      </div>
++    </Section>}
++    <Modal open={detailsOpen && !!selected && !!currentCapability} onClose={() => setDetailsOpen(false)}
++      title={t('capabilityDetailsTitle')} closeLabel={t('close')} className="dt-device-capability-modal">
++      {selected && currentCapability && <>
++        <div className="dt-device-detail-head dt-capability-detail-head">
++          <div className="dt-device-detail-copy"><h3>{currentCapability.capability}</h3>
++            <span className="dt-device-secondary dt-mono">{currentCapability.provider}</span></div>
++          <Tag tone={stateTone(currentCapability.status)}>{capabilityText(currentCapability.status)}</Tag>
++        </div>
++        {currentCapability.status === 'expired' && <Hint>{t('capabilityExpired')}</Hint>}
++        {currentCapability.status !== 'expired' && manifestState.loading && <Hint>{t('capabilityLoading')}</Hint>}
++        {manifestState.error && <p className="dt-error">{t('capabilityManifestError', { message: manifestState.error.message })}</p>}
++        {manifestState.data && <>
++          <dl className="dt-device-details">
++            <dt>{t('capabilityVersion')}</dt><dd>v{manifestState.data.version}</dd>
++            <dt>{t('capabilitySnapshot')}</dt><dd className="dt-mono">{manifestState.data.snapshotId}</dd>
++            <dt>{t('capabilityUpdated')}</dt><dd>{when(manifestState.data.updatedAt, t('lang'))}</dd>
++            <dt>{t('capabilityExpires')}</dt><dd>{when(manifestState.data.expiresAt, t('lang'))}</dd>
++            <dt>{t('capabilityDataTypes')}</dt><dd>{currentCapability.inputKinds.join(', ') || '—'} → {currentCapability.outputKinds.join(', ') || '—'}</dd>
++          </dl>
++          <div className="dt-capability-operations-head"><strong>{t('capabilityOperations')}</strong>
++            <span>{t('capabilityReadOnly')}</span></div>
++          {manifestState.data.operations.length
++            ? manifestState.data.operations.map(operation)
++            : <Hint>{t('capabilityNoOperations')}</Hint>}
++        </>}
++      </>}
++    </Modal>
++    {data?.available && !error && shown.length === 0 && <Hint>{t('devicesEmpty')}</Hint>}
++    <Hint>{t('deviceHeartbeatHint' as DshSuperagentKey)}</Hint>
++  </>
++}
+diff --git a/src/client/locales.ts b/src/client/locales.ts
+index d81d0d4..99f4738 100644
+--- a/src/client/locales.ts
++++ b/src/client/locales.ts
+@@ -116,6 +116,92 @@ const TEXT = {
+   'tab.trigger': ['触发', 'Trigger'],
+   'tab.eval': ['评估', 'Eval'],
+   'tab.execution': ['执行', 'Execution'],
++  'tab.devices': ['执行设备', 'Execution devices'],
++  refresh: ['刷新', 'Refresh'],
++  devicesIntro: ['查看执行设备连接、心跳和 Shell 执行资格。状态每 5 秒刷新。', 'View execution device connections, heartbeats, and Shell eligibility. Status refreshes every 5 seconds.'],
++  devicesSummary: ['共 {total} 台 · {online} 台在线 · {eligible} 台可执行', '{total} total · {online} online · {eligible} eligible'],
++  devicesUpdated: ['更新于 {time}', 'Updated {time}'],
++  devicesHubUnavailable: ['dsh-remote-exec Hub 未加载，暂时无法读取设备状态。', 'The dsh-remote-exec Hub is not loaded; device status is unavailable.'],
++  devicesPartialInventory: ['当前 Hub 版本只提供在线清单；升级 dsh-remote-exec 后可显示已配置的离线设备和最近 Pong。', 'This Hub version only reports online devices. Upgrade dsh-remote-exec to show configured offline devices and the last Pong.'],
++  devicesListTitle: ['设备清单', 'Device inventory'],
++  devicesFilterLabel: ['按连接状态筛选', 'Filter by connection state'],
++  'devicesFilter.all': ['全部', 'All'],
++  'devicesFilter.online': ['在线', 'Online'],
++  'devicesFilter.offline': ['离线', 'Offline'],
++  devicesEmpty: ['没有符合筛选条件的设备。', 'No devices match this filter.'],
++  deviceColumn: ['设备', 'Device'],
++  devicePlatformColumn: ['平台 / 角色', 'Platform / role'],
++  deviceConnectionColumn: ['连接状态', 'Connection'],
++  deviceShellColumn: ['Shell 资格', 'Shell eligibility'],
++  deviceHeartbeatColumn: ['最近 Pong', 'Last Pong'],
++  deviceProtocolColumn: ['协议', 'Protocol'],
++  'deviceState.offline': ['离线', 'Offline'],
++  'deviceState.handshaking': ['握手中', 'Handshaking'],
++  'deviceState.online': ['在线', 'Online'],
++  'deviceState.checking': ['心跳确认中', 'Heartbeat check'],
++  deviceShellEligible: ['可执行', 'Eligible'],
++  deviceShellOffline: ['设备未连接', 'Device disconnected'],
++  deviceShellHandshake: ['尚未就绪', 'Not ready'],
++  deviceShellRole: ['非 Shell 设备', 'Not a Shell host'],
++  deviceShellSandbox: ['沙箱不可用', 'Sandbox unavailable'],
++  deviceSandboxAvailable: ['可用', 'available'],
++  deviceSandboxUnavailable: ['不可用', 'unavailable'],
++  devicePlatformWindows: ['Windows', 'Windows'],
++  devicePlatformLinux: ['Linux', 'Linux'],
++  devicePlatformMacos: ['macOS', 'macOS'],
++  deviceUnknown: ['未知', 'Unknown'],
++  deviceNoHeartbeat: ['尚未收到 Pong', 'No Pong received'],
++  deviceConnected: ['连接 {time}', 'Connected {time}'],
++  deviceHeartbeatHint: ['Hub 每 15 秒发送 WebSocket Ping。未响应连接会在约 15–30 秒后移除；“心跳确认中”表示 Hub 正等待本轮 Pong。', 'The Hub sends a WebSocket Ping every 15 seconds. A peer that stops responding is removed after about 15–30 seconds; “Heartbeat check” means the Hub is waiting for the current Pong.'],
++  deviceDetailConnection: ['连接状态', 'Connection'],
++  deviceDetailHeartbeat: ['最近心跳', 'Last heartbeat'],
++  deviceDetailPlatform: ['设备平台', 'Platform'],
++  deviceDetailRole: ['设备角色', 'Device role'],
++  deviceDetailProtocol: ['协议版本', 'Protocol version'],
++  deviceDetailConnectedAt: ['最近连接', 'Last connected'],
++  deviceDetailShell: ['Shell 资格', 'Shell eligibility'],
++  deviceDetailSandbox: ['沙箱', 'Sandbox'],
++  deviceDetailNoConnection: ['当前无活动连接', 'No active connection'],
++  deviceDetailNoReport: ['设备未上报', 'Not reported'],
++  deviceHandshakeComplete: ['握手完成', 'Handshake complete'],
++  deviceHandshakePending: ['握手未完成', 'Handshake incomplete'],
++  deviceDetailHint: ['状态基于 Hub 最近心跳、握手和设备上报的信息。离线设备仍保留在列表中。', 'Status is based on the Hub heartbeat, handshake, and device report. Offline devices remain in the list.'],
++  capabilitiesTitle: ['能力', 'Capabilities'],
++  capabilityDetailsTitle: ['能力详情', 'Capability details'],
++  capabilityNoneShell: ['此设备没有上报 typed capability；Shell 执行资格单独显示。', 'This device has not reported typed capabilities; Shell eligibility is shown separately.'],
++  capabilityNone: ['此设备当前没有可展示的 typed capability。', 'This device has no typed capabilities to display.'],
++  capabilityOffline: ['设备离线，当前能力快照不可用。', 'The device is offline; its current capability snapshot is unavailable.'],
++  capabilityHandshake: ['设备尚未完成协议握手，暂时无法读取能力。', 'The device has not completed its protocol handshake; capabilities are unavailable.'],
++  capabilityLoading: ['正在读取所选能力的 manifest…', 'Loading the selected capability manifest…'],
++  capabilityManifestError: ['无法读取当前能力详情：{message}', 'Could not read the current capability details: {message}'],
++  capabilityExpired: ['能力快照已过期，请等待设备上报新快照后重新选择。', 'The capability snapshot has expired. Wait for a new device snapshot, then select it again.'],
++  capabilityOperationCount: ['{count} 个操作', '{count} operations'],
++  capabilityVersion: ['能力版本', 'Capability version'],
++  capabilitySnapshot: ['快照', 'Snapshot'],
++  capabilityUpdated: ['数据更新时间', 'Updated'],
++  capabilityExpires: ['快照过期时间', 'Snapshot expires'],
++  capabilityDataTypes: ['输入 / 输出类型', 'Input / output types'],
++  capabilityOperations: ['可用操作', 'Available operations'],
++  capabilityReadOnly: ['仅查看，不会执行', 'View only; nothing is executed'],
++  capabilityNoOperations: ['该能力未声明可用操作。', 'This capability declares no available operations.'],
++  capabilityEffects: ['副作用', 'Side effects'],
++  capabilityNoEffects: ['无', 'None'],
++  capabilityApproval: ['确认方式', 'Approval'],
++  'capabilityApproval.none': ['无需确认', 'No approval required'],
++  'capabilityApproval.local': ['设备本地确认', 'Local device approval'],
++  'capabilityApproval.user': ['用户确认', 'User approval'],
++  capabilityIdempotent: ['幂等', 'Idempotent'],
++  capabilityCancellable: ['可取消', 'Cancellable'],
++  capabilityLimits: ['资源限制', 'Resource limits'],
++  capabilityLimitsValue: ['超时 {timeout}s · 输入 {input} · 输出 {output} · 附件 {artifact}', 'Timeout {timeout}s · input {input} · output {output} · artifact {artifact}'],
++  capabilityState: ['能力状态', 'Capability state'],
++  'capabilityState.ready': ['就绪', 'Ready'],
++  'capabilityState.degraded': ['降级', 'Degraded'],
++  'capabilityState.blocked': ['受阻', 'Blocked'],
++  'capabilityState.unavailable': ['不可用', 'Unavailable'],
++  'capabilityState.expired': ['已过期', 'Expired'],
++  'capabilityState.unknown': ['未知', 'Unknown'],
++  notApplicable: ['不适用', 'N/A'],
+   // Overview
+   sourceError: ['{source} 来源异常', '{source} Source failing'],
+   needsYouNone: ['没有待处理的工单。', 'No pending Tickets.'],
