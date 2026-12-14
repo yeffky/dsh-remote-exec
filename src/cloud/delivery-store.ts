@@ -174,7 +174,9 @@ export class DeliveryStore {
     }
     const allowedNext: Readonly<Record<'claimed' | 'downloaded', readonly DeliveryState[]>> = {
       claimed: ['claimed', 'downloaded', 'failed', 'expired', 'cancelled'],
-      downloaded: ['completed', 'failed', 'expired', 'cancelled'],
+      // Repeating downloaded with a new sanitized result records user deferral
+      // without making the verified artifact terminal or unavailable.
+      downloaded: ['downloaded', 'completed', 'failed', 'expired', 'cancelled'],
     }
     if (current.state === 'pending' && state !== 'claimed' && state !== 'expired' && state !== 'cancelled'
       || (current.state === 'claimed' || current.state === 'downloaded') && !allowedNext[current.state].includes(state)) {

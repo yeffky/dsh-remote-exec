@@ -25,10 +25,6 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         createNotificationChannel()
-        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
-            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2001)
-        }
         showHome()
     }
 
@@ -36,6 +32,18 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (!handleDeepLink(intent.data)) refreshInbox()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != 2001) return
+        if (grantResults.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            MobilePush.register(this) { available -> runOnUiThread {
+                status(if (available) "已向 UnifiedPush 分发器请求注册。" else "通知权限已授予，但注册未完成；请检查 ntfy 分发器和 VAPID 配置。")
+            } }
+        } else {
+            status("通知权限未开启；待办仍可在应用内刷新。")
+        }
     }
 
     private fun showHome() {
@@ -52,6 +60,11 @@ class MainActivity : Activity() {
             content.addView(Button(this).apply {
                 text = "启用 / 刷新后台提醒"
                 setOnClickListener {
+                    if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                        != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2001)
+                        return@setOnClickListener
+                    }
                     MobilePush.register(this@MainActivity) { available -> runOnUiThread {
                         status(if (available) "已向 UnifiedPush 分发器请求注册。" else "未能启动注册；请检查 ntfy F-Droid 版、网络和 VAPID 公钥配置。")
                     } }
@@ -62,7 +75,7 @@ class MainActivity : Activity() {
             }
             content.addView(Button(this).apply {
                 text = "解除配对"
-                setOnClickListener { AlertDialog.Builder(this@MainActivity).setMessage("移除此设备的本地凭据？")
+                setOnClickListener { AlertDialog.Builder(this@MainActivity).setMessage("仅从本机移除设备凭据并取消提醒注册。若要撤销云端设备访问，请管理员在 Hub 配置中禁用该设备。")
                     .setNegativeButton("取消", null).setPositiveButton("解除") { _, _ ->
                         setBusy(true)
                         runAsync {
@@ -168,7 +181,10 @@ class MainActivity : Activity() {
         val fileName = name ?: FileIndex.find(this, delivery.id) ?: return status("本地文件不存在，请重新领取")
         AlertDialog.Builder(this).setTitle("确认处理文件")
             .setMessage("${delivery.name}\n${if (delivery.mediaType == "application/vnd.android.package-archive") "将打开系统安装器，安装仍需你在系统界面确认。" else "将打开文件选择的外部应用。"}")
-            .setNegativeButton("稍后", null)
+            .setNegativeButton("稍后") { _, _ ->
+                runAsync { runCatching { MobileApi.postState(this, delivery.id, "downloaded", "user-deferred") } }
+                status("文件已安全保留；你可以稍后从待办列表继续处理。")
+            }
             .setPositiveButton("继续") { _, _ ->
                 val uri = Uri.parse("content://$packageName.artifacts/$fileName")
                 val mime = delivery.mediaType
@@ -217,7 +233,14 @@ class MainActivity : Activity() {
         if (view.parent == null) content.addView(view)
     }
 
-    private fun setBusy(busy: Boolean) { if (::content.isInitialized) content.isEnabled = !busy }
+    private fun setBusy(busy: Boolean) {
+        if (::content.isInitialized) setEnabledRecursively(content, !busy)
+    }
+
+    private fun setEnabledRecursively(view: android.view.View, enabled: Boolean) {
+        view.isEnabled = enabled
+        if (view is ViewGroup) for (index in 0 until view.childCount) setEnabledRecursively(view.getChildAt(index), enabled)
+    }
     private fun runAsync(block: () -> Unit) { Thread(block).start() }
     private fun matchWidth() = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
 }
