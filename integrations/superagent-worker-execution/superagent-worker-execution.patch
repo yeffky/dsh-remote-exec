@@ -1,0 +1,157 @@
+diff --git a/src/index.ts b/src/index.ts
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -7,3 +7,3 @@
+ export const name = 'dsh-superagent'
+-export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess']
++export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'permissionPresets', 'tools', 'systemPrompt', 'skills', 'webServer', 'llm', 'subprocess', 'remoteExecHub']
+ export { Config }
+diff --git a/src/core/model.ts b/src/core/model.ts
+--- a/src/core/model.ts
++++ b/src/core/model.ts
+@@ -314,3 +314,3 @@
+ export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
+-export interface Execution { name: string; directory: string; assignment: string }
++export interface Execution { name: string; directory: string; assignment: string; deviceId?: string }
+ 
+diff --git a/src/app/runtime.ts b/src/app/runtime.ts
+--- a/src/app/runtime.ts
++++ b/src/app/runtime.ts
+@@ -23,3 +23,3 @@
+ import type { SetupProblem } from '../setup.ts'
+-import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
++import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+ import { ticketCard } from './cards.ts'
+@@ -47,3 +47,4 @@
+ import { mainTools, type MainToolsHost } from './tools/main.ts'
+-import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
++import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
++import { workerExecutionTools } from './tools/worker-execution.ts'
+ 
+@@ -76,3 +77,9 @@
+   readonly masterId: string
++  private readonly hostContext: Context
++  /** Unbound workers can still discover typed devices without a Shell target. */
++  executionDeviceId(sessionId: string): string | undefined {
++    const ticketId = ticketOfSession(sessionId)
++    return ticketId ? this.store.tickets.get(ticketId)?.execution?.deviceId : undefined
++  }
+   private readonly sourceLinks = new TextCache(200_000)
+   private readonly stopped = new AbortController()
+@@ -87,3 +94,4 @@
+   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
+     super(ctx, 'orchestrator')
++    this.hostContext = ctx
+     const runtime = this
+@@ -123,3 +131,18 @@
+         closing: () => this.closing(), environment,
+-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
++        tools: (agent, ticket) => ticket ? [
++          ...executorTools(this.toolHost, ticket),
++          ...workerExecutionTools({
++            taskId: ticket.id,
++            sessionId: agent.id,
++            boundShellDeviceId: () => this.executionDeviceId(agent.id),
++            getHub: () => {
++              const context = this.hostContext as unknown as { remoteExecHub?: unknown; get?: (name: string) => unknown }
++              return context?.remoteExecHub ?? context?.get?.('remoteExecHub')
++            },
++            isLive: () => {
++              const current = store.tickets.get(ticket.id)
++              return current !== undefined && !current.ended
++            },
++          }),
++        ] : mainTools(this.toolHost, agent) })
+       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
+diff --git a/src/app/sessions.ts b/src/app/sessions.ts
+--- a/src/app/sessions.ts
++++ b/src/app/sessions.ts
+@@ -9,3 +9,4 @@
+ import { key, liveTicket, type Ticket } from '../core/index.ts'
+-import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
++import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
++import { executionRoutingInstructions } from './tools/worker-execution.ts'
+ import type { HealthEntry } from '../infra/health.ts'
+@@ -247,3 +248,4 @@
+       const composed = host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', current ? host.environment(current) : undefined)
+-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}`
++      const routing = current ? `\n${executionRoutingInstructions}` : ''
++      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}\n${current ? mandateInstructions(current.mandate) : ''}${routing}`
+     }, ...(master ? { complete: true } : {}) }))
+diff --git a/src/app/tools/worker-execution.ts b/src/app/tools/worker-execution.ts
+new file mode 100644
+--- /dev/null
++++ b/src/app/tools/worker-execution.ts
+@@ -0,0 +1,72 @@
++/** Ticket-scoped entry points to the optional dsh-remote-exec Hub. */
++import { z } from 'zod'
++import { tool, type Tool } from './tool.ts'
++
++type Json = z.infer<ReturnType<typeof z.json>>
++type Target = { deviceId: string; provider: string; capability: string; snapshotId: string }
++interface ExecutionHub {
++  workerExecutionInventory(boundShellDeviceId?: string): unknown
++  getCapabilityManifest(deviceId: string, provider: string, capability: string, snapshotId: string): Promise<unknown>
++  invokeWorkerCapability(scope: { taskId: string; sessionId: string }, target: Target & {
++    operation: string; input: Record<string, Json>
++  }, signal: AbortSignal): Promise<unknown>
++}
++
++const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/)
++const target = z.object({ deviceId: identifier, provider: identifier, capability: identifier, snapshotId: identifier }).strict()
++
++export const executionRoutingInstructions = [
++  'Call execution_discover before using Bash or guessing whether an execution device is online.',
++  'Use Bash for work that requires a remote Shell only when remoteShell.status is ready. A Shell outage does not make typed devices offline.',
++  'For a task matching a typed capability, use execution_manifest then execution_invoke on that exact device, even if a Shell device is online.',
++  'Use read, glob and grep for files in the Superagent worker workspace. That workspace does not include Windows media.',
++  'For Jianying, use assets.list with an empty input for the configured root, or directory (relative), offset and limit for a page.',
++  'Use discovered relative media paths for draft.create-preview. A draft ready for preview is not an exported video.',
++  'Report the specific missing device, operation, or approval. Never retry a failed typed operation through Bash.',
++].join(' ')
++
++export function workerExecutionTools(options: {
++  taskId: string; sessionId: string; boundShellDeviceId: () => string | undefined;
++  getHub: () => unknown; isLive: () => boolean;
++}): Tool[] {
++  const hub = (): ExecutionHub | undefined => {
++    if (!options.isLive()) throw new Error('Ticket ended; new work needs a new authorized ticket')
++    const service = options.getHub() as Partial<ExecutionHub> | undefined
++    return typeof service?.workerExecutionInventory === 'function' && typeof service.getCapabilityManifest === 'function'
++      && typeof service.invokeWorkerCapability === 'function' ? service as ExecutionHub : undefined
++  }
++  const requireHub = (): ExecutionHub => {
++    const service = hub()
++    if (!service) throw new Error('Worker execution tools require an updated dsh-remote-exec Hub')
++    return service
++  }
++
++  return [
++    tool({
++      name: 'execution_discover',
++      description: 'Inspect the local Superagent runtime and live Hub routes without running Shell. Call before choosing Bash or a typed machine capability.',
++      schema: z.object({}).strict(),
++      execute: async () => hub()?.workerExecutionInventory(options.boundShellDeviceId()) ?? {
++        localRuntime: { scope: 'superagent-host', platform: process.platform, arch: process.arch },
++        remoteShell: { status: 'unknown' }, devices: [], capabilities: [],
++        reason: 'Worker execution tools require an updated dsh-remote-exec Hub',
++      },
++    }),
++    tool({
++      name: 'execution_manifest',
++      description: 'Read operation names, approval and limits for one device capability. Copy the target fields from execution_discover.',
++      schema: target,
++      execute: async (args, signal) => {
++        signal.throwIfAborted()
++        return await requireHub().getCapabilityManifest(args.deviceId, args.provider, args.capability, args.snapshotId)
++      },
++    }),
++    tool({
++      name: 'execution_invoke',
++      description: 'Run a declared typed operation under this Ticket. Copy the target and operation from discovery and manifest. For Jianying assets.list use {directory?, offset?, limit?}. For draft.create-preview supply {plan} with schema_version "1.0", name, assets [{id, path}], and a contiguous frame-aligned main track [{asset_id, source_start_us, target_start_us, duration_us}].',
++      schema: target.extend({ operation: identifier, input: z.record(z.string(), z.json()) }).strict(),
++      execute: async ({ input, ...args }, signal) => await requireHub().invokeWorkerCapability(
++        { taskId: options.taskId, sessionId: options.sessionId }, { ...args, input }, signal),
++    }),
++  ]
++}

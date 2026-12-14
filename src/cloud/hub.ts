@@ -1471,7 +1471,7 @@ function equalSecret(expected: string, supplied: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right)
 }
 
-function readAuthorizationFile(path: string): { revision: number; grants: ExecutionGrant[]; environmentGrants: EnvironmentGrant[] } | undefined {
+function readAuthorizationFile(path: string): { revision: number; grants: ExecutionGrant[]; environmentGrants?: EnvironmentGrant[] } | undefined {
   try {
     if (!existsSync(path)) return undefined
     const value: unknown = JSON.parse(readFileSync(path, 'utf8'))
@@ -1479,12 +1479,14 @@ function readAuthorizationFile(path: string): { revision: number; grants: Execut
     const record = value as Record<string, unknown>
     const revision = record.revision ?? 0
     const grants = record.grants
-    const environmentGrants = record.environmentGrants ?? []
+    const environmentGrants = record.environmentGrants
     if (!Number.isSafeInteger(revision) || (revision as number) < 0
-      || !Array.isArray(grants) || !Array.isArray(environmentGrants)) {
+      || !Array.isArray(grants) || (environmentGrants !== undefined && !Array.isArray(environmentGrants))) {
       throw new Error('authorization file has invalid fields')
     }
-    return { revision: revision as number, grants: grants as ExecutionGrant[], environmentGrants: environmentGrants as EnvironmentGrant[] }
+    // Files written before typed grants existed have no field. An explicit empty list still overrides profile defaults.
+    return { revision: revision as number, grants: grants as ExecutionGrant[],
+      ...(environmentGrants === undefined ? {} : { environmentGrants: environmentGrants as EnvironmentGrant[] }) }
   } catch (error) {
     throw new Error(`unable to load authorization file ${path}: ${error instanceof Error ? error.message : String(error)}`)
   }

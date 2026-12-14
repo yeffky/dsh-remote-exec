@@ -7,6 +7,7 @@
  * 为什么拆成独立条目：worker preset 运行在 `isolate` 作用域内，看不到主 Context
  * 的普通服务；把连接做成命名服务后，`isolate` 内的条目仍能按名解析到它。
  */
+import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
@@ -16,7 +17,7 @@ import type { ExecutionCapabilityStatus, ExecutionDevice, ExecutionDeviceStatus 
 import type { EnvironmentGrant, ExecutionGrant } from './execution-policy.ts'
 import type { EnvironmentInvocationRequest } from './hub.ts'
 import type { CreateDeliveryInput, DeliveryRecord } from './delivery-store.ts'
-import type { EnvironmentProgressParams, EnvironmentResultParams } from '../shared/protocol.ts'
+import type { EnvironmentProgressParams, EnvironmentResultParams, JsonValue } from '../shared/protocol.ts'
 import { AuditJournal } from './audit-journal.ts'
 
 export const Config: ReturnType<typeof z.object> = z.object({
@@ -178,6 +179,45 @@ export class RemoteExecHub extends Service<never> {
   /** List advertised capabilities without revealing host paths or provider secrets. */
   listCapabilities(deviceId?: string): ExecutionCapabilityStatus[] {
     return this.hub.listCapabilities(deviceId)
+  }
+
+  /** Read execution routes without probing a daemon with a command. */
+  workerExecutionInventory(boundShellDeviceId?: string) {
+    const devices = this.listDeviceStatuses()
+    const candidates = devices.filter(device => device.shellEligible
+      && (boundShellDeviceId === undefined || device.id === boundShellDeviceId))
+    const selected = candidates.length === 1 ? candidates[0] : undefined
+    return {
+      localRuntime: { scope: 'superagent-host', platform: process.platform, arch: process.arch },
+      remoteShell: {
+        status: selected ? 'ready' : candidates.length === 0 ? 'unavailable' : 'selection-required',
+        boundDeviceId: boundShellDeviceId ?? null,
+        deviceId: selected?.id ?? null,
+      },
+      devices,
+      capabilities: this.listCapabilities(),
+    }
+  }
+
+  /** Resolve operation versions and limits on the Hub, using caller-supplied trusted Ticket context. */
+  async invokeWorkerCapability(scope: { readonly taskId: string; readonly sessionId: string }, target: {
+    readonly deviceId: string; readonly provider: string; readonly capability: string; readonly snapshotId: string;
+    readonly operation: string; readonly input: Readonly<Record<string, JsonValue>>;
+  }, signal?: AbortSignal): Promise<EnvironmentResultParams> {
+    signal?.throwIfAborted()
+    const current = this.listCapabilities(target.deviceId).find(item => item.provider === target.provider
+      && item.capability === target.capability && item.snapshotId === target.snapshotId && item.status === 'ready')
+    if (current === undefined) throw new Error('Capability is not ready on this snapshot. Refresh execution discovery.')
+    const manifest = await this.getCapabilityManifest(target.deviceId, target.provider, target.capability, target.snapshotId)
+    const operation = manifest.operations.find(item => item.id === target.operation)
+    if (operation === undefined) throw new Error('Operation is not declared by this capability')
+    signal?.throwIfAborted()
+    const invocationId = randomUUID()
+    return await this.invokeEnvironment({
+      ...target, ...scope, invocationId, stepId: invocationId, idempotencyKey: invocationId,
+      capabilityVersion: manifest.version, operationVersion: operation.version, limits: operation.limits,
+      expiresAt: new Date(Date.now() + operation.limits.timeoutMs).toISOString(),
+    }, signal === undefined ? {} : { signal })
   }
 
   /** Read an immutable summary snapshot for one device. */
