@@ -1,7 +1,7 @@
 /** Fixed adapter for the pinned jianying-draft-mcp v0.1.1 provider. */
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { lstatSync, mkdtempSync, opendirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { extname, isAbsolute, join, relative, sep } from 'node:path'
 import type { LocalCapabilityProvider } from './capability-registry.ts'
 import type { McpStdioClient } from './mcp-stdio.ts'
 import type { OperationDescriptor } from '../shared/capabilities.ts'
@@ -32,13 +32,28 @@ const operation: OperationDescriptor = {
   limits: { timeoutMs: 300_000, maxInputBytes: 65_536, maxOutputBytes: 8_192 },
 }
 
+const listAssetsOperation: OperationDescriptor = {
+  id: 'assets.list',
+  version: '1',
+  input: 'json',
+  output: 'json',
+  idempotent: true,
+  cancellable: false,
+  sideEffects: [],
+  approval: 'user',
+  limits: { timeoutMs: 300_000, maxInputBytes: 8192, maxOutputBytes: 96 * 1024 },
+}
+
+const mediaExtensions = new Set(['.mp4', '.mov', '.m4v', '.mkv', '.avi', '.webm', '.mp3', '.wav', '.m4a', '.aac',
+  '.flac', '.jpg', '.jpeg', '.png', '.webp', '.gif'])
+
 /**
- * Register only validated draft creation; the adapter never exposes arbitrary MCP tools.
+ * Register scoped media discovery and validated draft creation.
  * @param providerId Stable local provider identity.
  * @param client Stdio client for the locally configured community MCP process.
  * @param config Approved media root and expected MCP input-schema fingerprints.
  * @param probeDesktop Reports whether the interactive Windows desktop is available.
- * @returns A provider exposing one fixed Jianying draft operation.
+ * @returns A provider exposing the reviewed Jianying operations.
  */
 export function createJianyingDraftProvider(providerId: string, client: McpStdioClient,
   config: JianyingDraftAdapterConfig, probeDesktop: () => Promise<boolean>): LocalCapabilityProvider {
@@ -57,7 +72,7 @@ export function createJianyingDraftProvider(providerId: string, client: McpStdio
       version: '0.1.1',
       inputKinds: ['json'],
       outputKinds: ['json'],
-      operations: [operation],
+      operations: [listAssetsOperation, operation],
       probe: async () => {
         if (!await probeDesktop()) return { status: 'blocked', reason: 'desktop-session-unavailable' }
         if (!await schemasMatch()) return { status: 'unavailable', reason: 'jianying-mcp-schema-review-required' }
@@ -68,10 +83,64 @@ export function createJianyingDraftProvider(providerId: string, client: McpStdio
           : { status: 'unavailable', reason: 'jianying-mcp-version-or-draft-root-unavailable' }
       },
       handlers: {
+        [listAssetsOperation.id]: async input => listAssets(assetRoot, input),
         [operation.id]: async (input, signal) => createPreview(client, assetRoot, input, signal, schemasMatch),
       },
     }],
   }
+}
+
+function listAssets(assetRoot: string, input: Readonly<Record<string, JsonValue>>): Readonly<Record<string, JsonValue>> {
+  const directory = input.directory ?? ''
+  const offset = input.offset ?? 0
+  const limit = input.limit ?? 20
+  if (!hasOnlyKeys(input, ['directory', 'offset', 'limit']) || typeof directory !== 'string'
+    || directory.length > 1024 || (directory !== '' && !directory.split('/').every(safeAssetSegment))
+    || typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > 4096
+    || typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 20) {
+    throw new TypeError('Use a visible relative asset directory, offset 0–4096, and limit 1–20')
+  }
+
+  let folder = assetRoot
+  try {
+    if (!lstatSync(folder).isDirectory()) throw new Error('invalid asset root')
+    for (const part of directory === '' ? [] : directory.split('/')) {
+      folder = join(folder, part)
+      if (!lstatSync(folder).isDirectory()) throw new Error('invalid asset directory')
+    }
+    const location = relative(assetRoot, realpathSync(folder))
+    if (location === '..' || location.startsWith(`..${sep}`) || isAbsolute(location)) throw new Error('invalid asset directory')
+  } catch {
+    throw new Error('Jianying asset directory is unavailable or outside the configured root')
+  }
+
+  const entries: Array<{ path: string; kind: 'directory' | 'media'; bytes?: number }> = []
+  try {
+    const handle = opendirSync(folder)
+    try {
+      let scanned = 0
+      for (let entry = handle.readSync(); entry !== null; entry = handle.readSync()) {
+        if (++scanned > 4096) throw new RangeError('asset directory scan limit exceeded')
+        if (!safeAssetSegment(entry.name)) continue
+        const path = directory === '' ? entry.name : `${directory}/${entry.name}`
+        if (path.length > 1024) continue
+        if (!entry.isDirectory() && !(entry.isFile() && mediaExtensions.has(extname(entry.name).toLowerCase()))) continue
+        const stat = lstatSync(join(folder, entry.name), { throwIfNoEntry: false })
+        if (stat?.isDirectory() && entry.isDirectory()) entries.push({ path, kind: 'directory' })
+        if (stat?.isFile() && entry.isFile()) entries.push({ path, kind: 'media', bytes: stat.size })
+      }
+    } finally { handle.closeSync() }
+  } catch (error) {
+    if (error instanceof RangeError) throw new Error('Jianying asset directory exceeds 4096 entries. Specify a smaller subdirectory.')
+    throw new Error('Unable to read the Jianying asset directory')
+  }
+  entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+  return { directory, entries: entries.slice(offset, offset + limit), nextOffset: offset + limit < entries.length ? offset + limit : null }
+}
+
+function safeAssetSegment(segment: string): boolean {
+  return segment !== '' && !segment.startsWith('.') && !/[\\/:\u0000-\u001f\u007f]/.test(segment)
+    && !segment.endsWith('.') && !segment.endsWith(' ')
 }
 
 async function createPreview(client: McpStdioClient, assetRoot: string, input: Readonly<Record<string, JsonValue>>,

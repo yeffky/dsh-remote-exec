@@ -7,6 +7,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 
 /** Authenticated foreground API for this explicitly paired mobile device. */
 object MobileApi {
@@ -76,9 +77,9 @@ object MobileApi {
     private fun request(context: Context, method: String, path: String, body: ByteArray? = null, grant: String? = null): ByteArray {
         val endpoint = SecureConfig.read(context, "endpoint") ?: throw IllegalStateException("请先配对设备")
         val token = SecureConfig.read(context, "token") ?: throw IllegalStateException("设备凭据不可用，请重新配对")
-        val url = URL(endpoint.trimEnd('/') + path)
-        require(url.protocol == "https" || url.host in listOf("localhost", "127.0.0.1", "10.0.2.2")) { "云端地址必须使用 HTTPS" }
+        val url = apiUrl(endpoint, path)
         val connection = (url.openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
             requestMethod = method
             connectTimeout = 10_000
             readTimeout = 30_000
@@ -103,8 +104,9 @@ object MobileApi {
     private fun download(context: Context, path: String, grant: String, delivery: Delivery, destination: File) {
         val endpoint = SecureConfig.read(context, "endpoint") ?: throw IllegalStateException("请先配对设备")
         val token = SecureConfig.read(context, "token") ?: throw IllegalStateException("设备凭据不可用，请重新配对")
-        val url = URL(endpoint.trimEnd('/') + path)
+        val url = apiUrl(endpoint, path)
         val connection = (url.openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
             requestMethod = "GET"
             connectTimeout = 10_000
             readTimeout = 30_000
@@ -112,7 +114,11 @@ object MobileApi {
             setRequestProperty("X-DSH-Artifact-Grant", grant)
         }
         try {
-            if (connection.responseCode !in 200..299) throw IllegalStateException("artifact-download-failed")
+            if (connection.responseCode !in 200..299) throw IllegalStateException("文件下载失败（HTTP ${connection.responseCode}），请重新领取或检查云端任务")
+            val responseType = connection.getHeaderField("Content-Type")?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+            if (responseType != null && responseType != delivery.mediaType.lowercase(Locale.ROOT)) {
+                throw IllegalStateException("artifact-integrity-check-failed")
+            }
             val advertisedLength = connection.getHeaderField("Content-Length")?.toLongOrNull()
             if (advertisedLength != null && advertisedLength != delivery.size) throw IllegalStateException("artifact-integrity-check-failed")
             val digest = MessageDigest.getInstance("SHA-256")
@@ -133,5 +139,13 @@ object MobileApi {
                 throw IllegalStateException("artifact-integrity-check-failed")
             }
         } finally { connection.disconnect() }
+    }
+
+    private fun apiUrl(endpoint: String, path: String): URL {
+        require(path.startsWith("/api/v1/") && !path.contains("..")) { "云端 API 路径无效" }
+        val base = URL(endpoint)
+        require((base.protocol == "https" || base.host in listOf("localhost", "127.0.0.1", "10.0.2.2"))
+            && base.userInfo == null && base.query == null && base.ref == null) { "云端地址必须使用 HTTPS，且不能包含账号、查询参数或片段" }
+        return URL(endpoint.trimEnd('/') + path)
     }
 }

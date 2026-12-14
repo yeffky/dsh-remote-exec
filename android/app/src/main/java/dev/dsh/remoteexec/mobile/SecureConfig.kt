@@ -41,7 +41,12 @@ object SecureConfig {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("pushStatus", status.take(128)).apply()
     }
 
-    fun clear(context: Context) { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply() }
+    fun clear(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+        val store = keyStore()
+        if (store.containsAlias(AES_ALIAS)) store.deleteEntry(AES_ALIAS)
+        if (store.containsAlias(RSA_ALIAS)) store.deleteEntry(RSA_ALIAS)
+    }
 
     private fun encrypt(context: Context, value: String): String {
         if (Build.VERSION.SDK_INT >= 23) {

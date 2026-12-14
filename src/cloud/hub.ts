@@ -1233,6 +1233,8 @@ export class RemoteHub {
       provider: params.provider,
       capability: params.capability,
       taskId: params.taskId,
+      operation: params.operation,
+      operationVersion: params.operationVersion,
       ...(params.projectId === undefined ? {} : { projectId: params.projectId }),
     }, this.environmentGrants)
     if (policy.kind === 'denied') {
@@ -1270,7 +1272,10 @@ export class RemoteHub {
       this.auditEnvironment(invocation, 'denied', 'operation is undeclared or its limits exceed the provider declaration')
       throw new Error('operation is undeclared or its limits exceed the provider declaration')
     }
-    if (operation.approval === 'user' && authorization.policy !== 'ask') {
+    const operationPreapproved = policy.kind === 'granted'
+      && policy.preapprovedOperation?.id === operation.id
+      && policy.preapprovedOperation.version === operation.version
+    if (operation.approval === 'user' && authorization.policy !== 'ask' && !operationPreapproved) {
       if (this.environmentApprovalProvider === undefined) {
         this.auditEnvironment(invocation, 'review', 'operation requires one-time user approval')
         throw new Error('environment operation requires ask approval')
@@ -1310,7 +1315,11 @@ export class RemoteHub {
     return {
       revision: this.authorizationRevision,
       grants: this.authorizationGrants.map(grant => ({ ...grant, mode: grant.mode ?? 'always', capabilities: [...grant.capabilities] })),
-      environmentGrants: this.environmentGrants.map(grant => ({ ...grant })),
+      environmentGrants: this.environmentGrants.map(grant => ({ ...grant,
+        ...(grant.preapprovedOperations === undefined ? {} : {
+          preapprovedOperations: grant.preapprovedOperations.map(operation => ({ ...operation })),
+        }),
+      })),
     }
   }
 
@@ -1326,7 +1335,11 @@ export class RemoteHub {
     validateExecutionGrants(grants)
     validateEnvironmentGrants(environmentGrants)
     const nextGrants = grants.map(grant => ({ ...grant, mode: grant.mode ?? 'always', capabilities: [...grant.capabilities] }))
-    const nextEnvironmentGrants = environmentGrants.map(grant => ({ ...grant }))
+    const nextEnvironmentGrants = environmentGrants.map(grant => ({ ...grant,
+      ...(grant.preapprovedOperations === undefined ? {} : {
+        preapprovedOperations: grant.preapprovedOperations.map(operation => ({ ...operation })),
+      }),
+    }))
     const nextRevision = this.authorizationRevision + 1
     if (!Number.isSafeInteger(nextRevision)) throw new RangeError('execution authorization revision exceeded the safe integer range')
     if (this.authorizationFile !== undefined) writeAuthorizationFile(this.authorizationFile, nextRevision, nextGrants, nextEnvironmentGrants)
@@ -1458,7 +1471,7 @@ function equalSecret(expected: string, supplied: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right)
 }
 
-function readAuthorizationFile(path: string): { revision: number; grants: ExecutionGrant[]; environmentGrants: EnvironmentGrant[] } | undefined {
+function readAuthorizationFile(path: string): { revision: number; grants: ExecutionGrant[]; environmentGrants?: EnvironmentGrant[] } | undefined {
   try {
     if (!existsSync(path)) return undefined
     const value: unknown = JSON.parse(readFileSync(path, 'utf8'))
@@ -1466,12 +1479,14 @@ function readAuthorizationFile(path: string): { revision: number; grants: Execut
     const record = value as Record<string, unknown>
     const revision = record.revision ?? 0
     const grants = record.grants
-    const environmentGrants = record.environmentGrants ?? []
+    const environmentGrants = record.environmentGrants
     if (!Number.isSafeInteger(revision) || (revision as number) < 0
-      || !Array.isArray(grants) || !Array.isArray(environmentGrants)) {
+      || !Array.isArray(grants) || (environmentGrants !== undefined && !Array.isArray(environmentGrants))) {
       throw new Error('authorization file has invalid fields')
     }
-    return { revision: revision as number, grants: grants as ExecutionGrant[], environmentGrants: environmentGrants as EnvironmentGrant[] }
+    // Files written before typed grants existed have no field. An explicit empty list still overrides profile defaults.
+    return { revision: revision as number, grants: grants as ExecutionGrant[],
+      ...(environmentGrants === undefined ? {} : { environmentGrants: environmentGrants as EnvironmentGrant[] }) }
   } catch (error) {
     throw new Error(`unable to load authorization file ${path}: ${error instanceof Error ? error.message : String(error)}`)
   }

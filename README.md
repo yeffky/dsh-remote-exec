@@ -158,6 +158,28 @@ local device approval. A local approval operation is refused unless its local
 provider adapter supplies that check. None of these grants changes daemon
 sandbox, network, credential, filesystem, or device limits.
 
+An `always` task grant may also include `preapprovedOperations`, a list of exact
+operation ID/version pairs. This skips the extra per-operation user prompt only
+for those operations in that task. The grant still needs to match the authenticated
+device, provider, and capability, and all normal invocation and local approval
+checks remain active. Project grants cannot use this field. For example:
+
+```json
+{
+  "id": "jianying-task-grant",
+  "deviceId": "windows-main",
+  "provider": "dsh.jianying.local",
+  "capability": "media.edit.jianying",
+  "taskId": "<task-id>",
+  "mode": "always",
+  "preapprovedOperations": [
+    { "id": "assets.list", "version": "1" },
+    { "id": "draft.create-preview", "version": "1" }
+  ],
+  "expiresAt": "<expiry-time>"
+}
+```
+
 The bundled `dsh-remote-exec.local/environment.info/system.describe` operation is
 a read-only protocol example that reports platform and sandbox state. Existing
 Shell remains on `ctx.shell` and `shellExec`/`workspaceExec`; no arbitrary command

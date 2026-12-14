@@ -401,7 +401,8 @@ export class RemoteShellExecutor {
     try {
       peer = this.hub.peer(requestedDeviceId)
     } catch (error) {
-      return rejectedExecution(spec, error instanceof Error ? error.message : String(error))
+      const reason = error instanceof Error ? error.message : String(error)
+      return rejectedExecution(spec, `${reason}. If available, use execution_discover to inspect Shell readiness and typed capabilities.`)
     }
     const deviceId = peer.deviceId
     if (deviceId === undefined) throw new Error('remote execution device has no authenticated stable identity')
