@@ -47,6 +47,8 @@ export interface EnvironmentGrant {
   readonly projectId?: string
   readonly taskId?: string
   readonly mode: ExecutionPolicyMode
+  /** Operations that do not need a second user prompt within this exact task. */
+  readonly preapprovedOperations?: readonly { readonly id: string; readonly version: string }[]
   readonly expiresAt: string
   readonly revokedAt?: string
 }
@@ -58,6 +60,8 @@ export interface EnvironmentAuthorizationRequest {
   readonly capability: string
   readonly projectId?: string
   readonly taskId: string
+  readonly operation?: string
+  readonly operationVersion?: string
   readonly now?: number
 }
 
@@ -69,7 +73,7 @@ export type ExecutionAuthorizationDecision =
 
 /** Authorization decision for one typed environment operation. */
 export type EnvironmentAuthorizationDecision =
-  | { readonly kind: 'granted'; readonly grantId: string; readonly mode: 'always' }
+  | { readonly kind: 'granted'; readonly grantId: string; readonly mode: 'always'; readonly preapprovedOperation?: { readonly id: string; readonly version: string } }
   | { readonly kind: 'review'; readonly mode: 'delegate' | 'ask' }
   | { readonly kind: 'denied'; readonly mode: 'never'; readonly reason: 'policy' }
 
@@ -127,6 +131,21 @@ export function validateEnvironmentGrants(grants: readonly EnvironmentGrant[]): 
       throw new TypeError(`environment grant ${grant.id} must have exactly one valid projectId or taskId`)
     }
     if (!Object.hasOwn(STRENGTH, grant.mode)) throw new TypeError(`environment grant ${grant.id} has an unsupported decision mode`)
+    if (grant.preapprovedOperations !== undefined) {
+      if (grant.taskId === undefined || grant.mode !== 'always' || !Array.isArray(grant.preapprovedOperations)
+        || grant.preapprovedOperations.length === 0 || grant.preapprovedOperations.length > 64) {
+        throw new TypeError(`environment grant ${grant.id} operation preapproval must be a non-empty task-scoped always grant`)
+      }
+      const operationKeys = new Set<string>()
+      for (const operation of grant.preapprovedOperations) {
+        if (operation === null || typeof operation !== 'object' || !validPolicyId(operation.id) || !validPolicyId(operation.version)) {
+          throw new TypeError(`environment grant ${grant.id} has an invalid preapproved operation`)
+        }
+        const key = `${operation.id}\0${operation.version}`
+        if (operationKeys.has(key)) throw new TypeError(`environment grant ${grant.id} has a duplicate preapproved operation`)
+        operationKeys.add(key)
+      }
+    }
     if (!validTime(grant.expiresAt) || (grant.revokedAt !== undefined && !validTime(grant.revokedAt))) {
       throw new TypeError(`environment grant ${grant.id} has an invalid lifetime`)
     }
@@ -138,6 +157,7 @@ export function decideEnvironmentAuthorization(request: EnvironmentAuthorization
   grants: readonly EnvironmentGrant[]): EnvironmentAuthorizationDecision {
   const now = request.now ?? Date.now()
   let selected: EnvironmentGrant | undefined
+  let selectedOperation: { id: string; version: string } | undefined
   for (const grant of grants) {
     if (grant.deviceId !== request.deviceId || grant.provider !== request.provider
       || grant.capability !== request.capability || Date.parse(grant.expiresAt) <= now
@@ -146,12 +166,24 @@ export function decideEnvironmentAuthorization(request: EnvironmentAuthorization
       ? grant.taskId === request.taskId
       : grant.projectId === request.projectId
     if (!matches) continue
-    if (selected === undefined || STRENGTH[grant.mode] > STRENGTH[selected.mode]) selected = grant
+    const preapprovedOperation = request.operation !== undefined && request.operationVersion !== undefined
+      && grant.taskId === request.taskId && grant.mode === 'always'
+      && grant.preapprovedOperations?.some(operation => operation.id === request.operation
+        && operation.version === request.operationVersion) === true
+      ? { id: request.operation, version: request.operationVersion }
+      : undefined
+    if (selected === undefined || STRENGTH[grant.mode] > STRENGTH[selected.mode]
+      || (STRENGTH[grant.mode] === STRENGTH[selected.mode]
+        && preapprovedOperation !== undefined && selectedOperation === undefined)) {
+      selected = grant
+      selectedOperation = preapprovedOperation
+    }
   }
   if (selected === undefined) return { kind: 'review', mode: 'ask' }
   if (selected.mode === 'never') return { kind: 'denied', mode: 'never', reason: 'policy' }
   if (selected.mode !== 'always') return { kind: 'review', mode: selected.mode }
-  return { kind: 'granted', grantId: selected.id, mode: 'always' }
+  return { kind: 'granted', grantId: selected.id, mode: 'always',
+    ...(selectedOperation === undefined ? {} : { preapprovedOperation: selectedOperation }) }
 }
 
 function validPolicyId(value: string): boolean {
