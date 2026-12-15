@@ -13,8 +13,10 @@ import { isIP } from 'node:net'
 import { domainToASCII } from 'node:url'
 import { join } from 'node:path'
 import { WebSocketServer, type WebSocket } from 'ws'
-import { Methods, Events, PROTOCOL_VERSION, request, event, parse } from '../shared/protocol.ts'
-import type { CapabilityManifestParams, EnvironmentInvokeParams, EnvironmentInvokeResult, EnvironmentProgressParams, EnvironmentResultParams, NetworkOpenParams, SandboxReport } from '../shared/protocol.ts'
+import { Methods, Events, ProtocolFeatures, PROTOCOL_VERSION, request, event, parse } from '../shared/protocol.ts'
+import type { CapabilityManifestParams, EnvironmentInvokeParams, EnvironmentInvokeResult, EnvironmentProgressParams, EnvironmentResultParams,
+  McpToolCallParams, McpToolsListResult, NetworkOpenParams, SandboxReport } from '../shared/protocol.ts'
+import { normalizeJsonSchema } from '../shared/json-schema.ts'
 import {
   normalizeCapabilityManifest,
   normalizeEnvironmentSummary,
@@ -27,10 +29,13 @@ import { DeliveryStore, type CreateDeliveryInput, type DeliveryRecord } from './
 import { UnifiedPushAdapter } from './unifiedpush.ts'
 import {
   decideEnvironmentAuthorization,
+  decideMcpAuthorization,
   validateExecutionGrants,
   validateEnvironmentGrants,
+  validateMcpGrants,
   type EnvironmentAuthorizationDecision,
   type EnvironmentGrant,
+  type McpGrant,
   type ExecutionGrant,
 } from './execution-policy.ts'
 
@@ -41,6 +46,7 @@ const log = (...args: unknown[]): void => {
 const MAX_NETWORK_TUNNELS = 8
 const MAX_DELIVERY_STATUS_BODY_BYTES = 4_096
 const PEER_HEARTBEAT_INTERVAL_MS = 15_000
+const MCP_METHODS = new Set<string>([Methods.McpToolsList, Methods.McpToolCall, Methods.McpToolCancel])
 
 interface DownloadGrant {
   readonly deviceId: string
@@ -95,6 +101,14 @@ function readEnvironmentSummary(value: unknown): EnvironmentSummary | undefined 
   }
 }
 
+function readProtocolFeatures(value: unknown): string[] | undefined {
+  if (value === undefined) return []
+  if (!Array.isArray(value) || value.length > 32
+    || !value.every(item => typeof item === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(item))
+    || new Set(value).size !== value.length) return undefined
+  return value.filter((item): item is string => item === ProtocolFeatures.McpToolsV1)
+}
+
 /** One device's cloud-side identity, bound to its unique bearer credential. */
 export interface DeviceCredential {
   readonly id: string
@@ -129,6 +143,7 @@ interface PendingCall {
   resolve(value: unknown): void
   reject(error: Error): void
   timer: NodeJS.Timeout
+  cleanup(): void
 }
 
 interface PendingEnvironmentInvocation {
@@ -173,6 +188,8 @@ export class Peer {
   /** Latest immutable capability snapshot reported by this daemon. */
   capabilitySnapshot?: CapabilitySnapshot
   protocolVersion?: number
+  /** Optional feature flags negotiated by the authenticated ready handshake. */
+  features: string[] = []
   shellOnlyCompatibility = false
   /** Historical snapshots retained for invocation references during this connection. */
   readonly capabilitySnapshots = new Map<string, CapabilitySnapshot>()
@@ -219,6 +236,7 @@ export class Peer {
       if (!waiter) return
       this.pending.delete(id)
       clearTimeout(waiter.timer)
+      waiter.cleanup()
       const error = msg.error as { code?: number; message?: string } | undefined
       if (error) waiter.reject(new RemoteCallError(
         typeof error.code === 'number' ? error.code : -32000,
@@ -254,6 +272,12 @@ export class Peer {
           break
         }
         const hostRole = reportedRole ?? 'shell'
+        const features = readProtocolFeatures(params.features)
+        if (features === undefined) {
+          log('拒绝包含无效协议 feature 列表的 daemon ready 事件')
+          this.socket.close(1002, 'invalid protocol features')
+          break
+        }
         if (hostRole !== this.expectedHostRole) {
           log(`拒绝执行宿主角色不匹配的 daemon ready expected=${this.expectedHostRole}`)
           this.socket.close(1008, 'host role mismatch')
@@ -293,6 +317,7 @@ export class Peer {
         this.hostRole = hostRole
         this.sandbox = sandbox
         this.protocolVersion = protocolVersion
+        this.features = features
         this.shellOnlyCompatibility = shellOnlyCompatibility
         this.capabilityRevision = 0
         this.capabilitySnapshot = undefined
@@ -432,6 +457,7 @@ export class Peer {
     this.protocolReady = false
     for (const [, waiter] of this.pending) {
       clearTimeout(waiter.timer)
+      waiter.cleanup()
       waiter.reject(new Error('remote daemon disconnected'))
     }
     this.pending.clear()
@@ -504,12 +530,16 @@ export class Peer {
   }
 
   /** 发送请求并等待响应。连接已断时立即拒绝，不排队。 */
-  async call<T>(method: string, params: unknown, timeoutMs = 60_000): Promise<T> {
+  async call<T>(method: string, params: unknown, timeoutMs = 60_000, signal?: AbortSignal): Promise<T> {
     if (this.socket.readyState !== 1) throw new Error('remote daemon not connected')
     if (this.hostRole !== 'shell' && (method === Methods.ShellExec || method === Methods.WorkspaceExec
       || method === Methods.ShellStdin || method === Methods.Terminate)) {
       throw new Error('typed-only execution hosts do not accept Shell RPC')
     }
+    if (MCP_METHODS.has(method) && !this.features.includes(ProtocolFeatures.McpToolsV1)) {
+      throw new Error('remote device does not advertise MCP tools support')
+    }
+    signal?.throwIfAborted()
     const id = this.nextId++
     const requestRecord = params !== null && typeof params === 'object' ? params as Record<string, unknown> : undefined
     const spawnId = typeof requestRecord?.spawnId === 'string' ? requestRecord.spawnId : undefined
@@ -520,14 +550,26 @@ export class Peer {
       return await new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
+        signal?.removeEventListener('abort', abort)
         reject(new Error(`remote call ${method} timed out`))
       }, timeoutMs)
+      const abort = (): void => {
+        const pending = this.pending.get(id)
+        if (pending === undefined) return
+        this.pending.delete(id)
+        clearTimeout(pending.timer)
+        pending.cleanup()
+        reject(signal?.reason instanceof Error ? signal.reason : new Error('remote call aborted'))
+      }
       this.pending.set(id, {
         resolve: value => { resolve(value as T) },
         reject,
         timer,
+        cleanup: () => signal?.removeEventListener('abort', abort),
       })
-      this.socket.send(JSON.stringify(request(id, method, params)))
+      signal?.addEventListener('abort', abort, { once: true })
+      try { this.socket.send(JSON.stringify(request(id, method, params))) }
+      catch (error) { abort(); reject(error instanceof Error ? error : new Error(String(error))) }
       })
     } catch (error) {
       if (networkAuthorized && spawnId !== undefined) this.networkAuthorizedSpawns.delete(spawnId)
@@ -635,6 +677,7 @@ export interface RemoteHubOptions {
   authorization?: {
     readonly grants?: readonly ExecutionGrant[]
     readonly environmentGrants?: readonly EnvironmentGrant[]
+    readonly mcpGrants?: readonly McpGrant[]
   }
   /** Optional local JSON file used to retain the client-managed policy document across restarts. */
   authorizationFile?: string
@@ -653,6 +696,7 @@ export interface RemoteHubOptions {
   onPeer?(peer: Peer): void
   /** Receives secret-free invocation decisions and terminal outcomes for local audit. */
   onEnvironmentAudit?(entry: EnvironmentAuditEntry): void
+  onMcpAudit?(entry: McpAuditEntry): void
 }
 
 /** Secret-free audit facts for one typed provider invocation. */
@@ -686,6 +730,40 @@ export type EnvironmentInvocationRequest = { readonly deviceId: string; readonly
 export type EnvironmentApprovalProvider = (request: EnvironmentInvocationRequest,
   mode: 'delegate' | 'ask', revision: number) => Promise<EnvironmentInvokeParams['authorization'] | undefined>
 
+/** Ticket-scoped request for one dynamic MCP tool on an exact device. */
+export interface McpToolInvocationRequest {
+  readonly invocationId: string
+  readonly deviceId: string
+  readonly taskId: string
+  readonly sessionId?: string
+  readonly signal?: AbortSignal
+  readonly projectId?: string
+  readonly serverId: string
+  readonly toolName: string
+  readonly catalogVersion: string
+  readonly schemaHash: string
+  readonly arguments: Readonly<Record<string, import('../shared/protocol.ts').JsonValue>>
+  readonly timeoutMs: number
+}
+
+export type McpApprovalProvider = (request: McpToolInvocationRequest, mode: 'delegate' | 'ask', revision: number) =>
+  Promise<EnvironmentInvokeParams['authorization'] | undefined>
+
+export interface McpAuditEntry {
+  readonly invocationId: string
+  readonly deviceId: string
+  readonly taskId: string
+  readonly projectId?: string
+  readonly serverId: string
+  readonly toolName: string
+  readonly authorizationRevision: number
+  readonly decision: 'granted' | 'review' | 'denied'
+  readonly grantId?: string
+  readonly outcome?: 'succeeded' | 'failed' | 'cancelled'
+  readonly durationMs?: number
+  readonly reason?: string
+}
+
 /** Safe client-facing summary of one currently connected execution device. */
 export interface ExecutionDevice {
   readonly id: string
@@ -694,6 +772,7 @@ export interface ExecutionDevice {
   readonly protocolVersion: number
   readonly hostRole: 'shell' | 'typed' | 'mobile'
   readonly shellOnlyCompatibility: boolean
+  readonly features: readonly string[]
   readonly sandbox?: Omit<SandboxReport, 'reason'>
   readonly capabilitySnapshot?: Pick<CapabilitySnapshot, 'snapshotId' | 'revision' | 'digest' | 'expiresAt'> & {
     readonly health: EnvironmentSummary['health']
@@ -742,6 +821,7 @@ export class RemoteHub {
   private authorizationRevision = 0
   private authorizationGrants: ExecutionGrant[]
   private environmentGrants: EnvironmentGrant[]
+  private mcpGrants: McpGrant[]
   private readonly authorizationFile: string | undefined
   private readonly networkAllowedDomains: readonly string[]
   private readonly compatibilityMode: 'reject' | 'shell-only'
@@ -753,6 +833,8 @@ export class RemoteHub {
   private readonly downloadGrants = new Map<string, DownloadGrant>()
   private readonly downloadGrantTtlMs: number
   private readonly deliveryCleanupTimer: NodeJS.Timeout | undefined
+  private readonly onMcpAudit: RemoteHubOptions['onMcpAudit']
+  private mcpApprovalProvider: McpApprovalProvider | undefined
 
   constructor(options: RemoteHubOptions = {}) {
     const { port = 7777, host = '127.0.0.1', devices = [], onPeer, authorization, authorizationFile } = options
@@ -806,8 +888,11 @@ export class RemoteHub {
     this.authorizationRevision = persisted?.revision ?? 0
     this.authorizationGrants = [...(persisted?.grants ?? authorization?.grants ?? [])]
     this.environmentGrants = [...(persisted?.environmentGrants ?? authorization?.environmentGrants ?? [])]
+    this.mcpGrants = [...(persisted?.mcpGrants ?? authorization?.mcpGrants ?? [])]
     validateExecutionGrants(this.authorizationGrants)
     validateEnvironmentGrants(this.environmentGrants)
+    validateMcpGrants(this.mcpGrants)
+    this.onMcpAudit = options.onMcpAudit
     this.onEnvironmentAudit = options.onEnvironmentAudit
     this.server = createServer((httpRequest, response) => { void this.handleDeliveryHttp(httpRequest, response) })
     this.wss = new WebSocketServer({ server: this.server })
@@ -1097,6 +1182,7 @@ export class RemoteHub {
         protocolVersion: peer.protocolVersion ?? PROTOCOL_VERSION,
         hostRole: peer.hostRole,
         shellOnlyCompatibility: peer.shellOnlyCompatibility,
+        features: [...peer.features],
         ...(peer.sandbox === undefined ? {} : { sandbox: {
           mode: peer.sandbox.mode,
           available: peer.sandbox.available,
@@ -1206,6 +1292,143 @@ export class RemoteHub {
     throw new Error(`execution device is offline: ${deviceId}`)
   }
 
+  /** Discover MCP tools from one exact online device that negotiated the MCP tools feature. */
+  async listMcpTools(deviceId: string, signal?: AbortSignal): Promise<McpToolsListResult> {
+    const peer = [...this.peers.values()].find(candidate => candidate.deviceId === deviceId
+      && candidate.protocolReady && candidate.socket.readyState === 1)
+    if (peer === undefined) throw new Error(`execution device is offline: ${deviceId}`)
+    if (peer.hostRole !== 'typed' || !peer.features.includes(ProtocolFeatures.McpToolsV1)) {
+      throw new Error(`execution device does not provide MCP tools: ${deviceId}`)
+    }
+    const value = await peer.call<unknown>(Methods.McpToolsList, {}, 60_000, signal)
+    if (!isRecord(value) || typeof value.catalogVersion !== 'string' || !/^sha256-[a-f0-9]{64}$/.test(value.catalogVersion)
+      || !Array.isArray(value.tools) || value.tools.length > 512
+      || Buffer.byteLength(JSON.stringify(value), 'utf8') > 1_048_576) throw new Error('execution device returned an invalid MCP tool catalog')
+    const names = new Set<string>()
+    for (const raw of value.tools) {
+      if (!isRecord(raw) || typeof raw.name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(raw.name)
+        || typeof raw.serverId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw.serverId)
+        || typeof raw.originalName !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(raw.originalName)
+        || raw.name !== `${raw.serverId}__${raw.originalName}`
+        || typeof raw.schemaHash !== 'string' || !/^sha256-[a-f0-9]{64}$/.test(raw.schemaHash)
+        || !isRecord(raw.inputSchema)) throw new Error('execution device returned an invalid MCP tool descriptor')
+      if (names.has(raw.name)) throw new Error('execution device returned duplicate MCP tool names')
+      names.add(raw.name)
+      normalizeJsonSchema(raw.inputSchema, 'MCP tool input schema')
+      if (raw.description !== undefined && (typeof raw.description !== 'string' || raw.description.length > 1_000
+        || /(?:[A-Za-z]:[\\/]|\\\\|\/(?:home|root|Users)\/)/i.test(raw.description))) {
+        throw new Error('execution device returned unsafe MCP tool metadata')
+      }
+    }
+    return value as unknown as McpToolsListResult
+  }
+
+  /** Authorize, audit and invoke one MCP tool on the exact device named by its Worker. */
+  async invokeMcpTool(request: McpToolInvocationRequest, options: { readonly signal?: AbortSignal } = {}): Promise<Readonly<Record<string, import('../shared/protocol.ts').JsonValue>>> {
+    const startedAt = Date.now()
+    const audit = (decision: McpAuditEntry['decision'], reason?: string, grantId?: string,
+      outcome?: McpAuditEntry['outcome']): void => {
+      try {
+        this.onMcpAudit?.({
+          invocationId: request.invocationId, deviceId: request.deviceId, taskId: request.taskId,
+          ...(request.projectId === undefined ? {} : { projectId: request.projectId }),
+          serverId: request.serverId, toolName: request.toolName, authorizationRevision: this.authorizationRevision,
+          decision, ...(grantId === undefined ? {} : { grantId }), ...(outcome === undefined ? {} : { outcome }),
+          ...(outcome === undefined ? {} : { durationMs: Date.now() - startedAt }),
+          ...(reason === undefined ? {} : { reason: safeAuditReason(reason) }),
+        })
+      } catch { /* Audit observers must not change the operation result. */ }
+    }
+    const peer = [...this.peers.values()].find(candidate => candidate.deviceId === request.deviceId
+      && candidate.protocolReady && candidate.socket.readyState === 1)
+    if (peer === undefined) {
+      audit('denied', 'execution device is offline')
+      throw new Error(`execution device is offline: ${request.deviceId}`)
+    }
+    if (peer.hostRole !== 'typed' || !peer.features.includes(ProtocolFeatures.McpToolsV1)) {
+      audit('denied', 'device does not support MCP tools')
+      throw new Error('execution device does not provide MCP tools')
+    }
+    if (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs < 1 || request.timeoutMs > 600_000
+      || Buffer.byteLength(JSON.stringify(request.arguments), 'utf8') > 1_048_576) {
+      audit('denied', 'MCP invocation exceeds request limits')
+      throw new TypeError('MCP invocation exceeds request limits')
+    }
+    options.signal?.throwIfAborted()
+    let catalog: McpToolsListResult
+    try {
+      catalog = await this.listMcpTools(request.deviceId, options.signal)
+    } catch (error) {
+      audit('denied', 'MCP tool catalog discovery failed', undefined,
+        options.signal?.aborted ? 'cancelled' : 'failed')
+      throw error
+    }
+    const tool = catalog.tools.find(entry => entry.name === request.toolName && entry.serverId === request.serverId
+      && entry.schemaHash === request.schemaHash)
+    if (catalog.catalogVersion !== request.catalogVersion || tool === undefined) {
+      audit('denied', 'MCP tool catalog is stale or does not contain the requested tool')
+      throw new Error('MCP tool catalog changed; refresh tools/list')
+    }
+    const policy = decideMcpAuthorization({
+      deviceId: request.deviceId, serverId: request.serverId, toolName: request.toolName,
+      taskId: request.taskId, ...(request.projectId === undefined ? {} : { projectId: request.projectId }),
+    }, this.mcpGrants)
+    if (policy.kind === 'denied') {
+      audit('denied', 'MCP tool denied by policy')
+      throw new Error('MCP tool denied by policy')
+    }
+    if (policy.kind === 'review' && this.mcpApprovalProvider === undefined) {
+      audit('review', `MCP tool requires ${policy.mode} approval`)
+      throw new Error(`MCP tool requires ${policy.mode} approval`)
+    }
+    const decisionRevision = this.authorizationRevision
+    let authorization: EnvironmentInvokeParams['authorization'] | undefined
+    try {
+      authorization = policy.kind === 'granted'
+        ? { version: 1, revision: decisionRevision, decision: 'grant', policy: 'always', reference: policy.grantId }
+        : await this.mcpApprovalProvider!({ ...request, ...(options.signal === undefined ? {} : { signal: options.signal }) }, policy.mode, decisionRevision)
+    } catch (error) {
+      audit('review', 'MCP tool approval failed', undefined,
+        options.signal?.aborted ? 'cancelled' : 'failed')
+      throw error
+    }
+    if (authorization === undefined) {
+      audit('review', 'MCP tool approval was not granted')
+      throw new Error('MCP tool approval was not granted')
+    }
+    options.signal?.throwIfAborted()
+    if (authorization.revision !== decisionRevision || this.authorizationRevision !== decisionRevision) {
+      audit('denied', 'authorization changed while MCP approval was pending')
+      throw new Error('authorization changed while MCP approval was pending')
+    }
+    audit('granted', undefined, policy.kind === 'granted' ? policy.grantId : undefined)
+    const wire: McpToolCallParams = {
+      invocationId: request.invocationId, catalogVersion: request.catalogVersion,
+      serverId: request.serverId, toolName: request.toolName, schemaHash: request.schemaHash,
+      arguments: request.arguments, authorization, timeoutMs: request.timeoutMs,
+    }
+    const cancel = (): void => {
+      void peer.call(Methods.McpToolCancel, { invocationId: request.invocationId, authorization }, 5_000).catch(() => {})
+    }
+    options.signal?.addEventListener('abort', cancel, { once: true })
+    try {
+      options.signal?.throwIfAborted()
+      const output = await peer.call<unknown>(Methods.McpToolCall, wire, request.timeoutMs + 5_000, options.signal)
+      if (options.signal?.aborted) throw options.signal.reason
+      if (!isRecord(output) || Buffer.byteLength(JSON.stringify(output), 'utf8') > 1_048_576) {
+        throw new Error('MCP tool returned an invalid or oversized result')
+      }
+      audit('granted', undefined, policy.kind === 'granted' ? policy.grantId : undefined, 'succeeded')
+      return output as Readonly<Record<string, import('../shared/protocol.ts').JsonValue>>
+    } catch (error) {
+      audit('granted', error instanceof Error ? error.message : 'MCP tool failed',
+        policy.kind === 'granted' ? policy.grantId : undefined, options.signal?.aborted ? 'cancelled' : 'failed')
+      throw error
+    } finally {
+      options.signal?.removeEventListener('abort', cancel)
+    }
+  }
+
   /** Authorize and route one typed operation to the exact authenticated snapshot owner. */
   async invokeEnvironment(params: EnvironmentInvocationRequest,
     options: { readonly signal?: AbortSignal; readonly onProgress?: (progress: EnvironmentProgressParams) => void } = {}): Promise<EnvironmentResultParams> {
@@ -1311,7 +1534,7 @@ export class RemoteHub {
   }
 
   /** Read the current policy document for the client settings surface. */
-  authorizationSnapshot(): { revision: number; grants: ExecutionGrant[]; environmentGrants: EnvironmentGrant[] } {
+  authorizationSnapshot(): { revision: number; grants: ExecutionGrant[]; environmentGrants: EnvironmentGrant[]; mcpGrants: McpGrant[] } {
     return {
       revision: this.authorizationRevision,
       grants: this.authorizationGrants.map(grant => ({ ...grant, mode: grant.mode ?? 'always', capabilities: [...grant.capabilities] })),
@@ -1320,6 +1543,7 @@ export class RemoteHub {
           preapprovedOperations: grant.preapprovedOperations.map(operation => ({ ...operation })),
         }),
       })),
+      mcpGrants: this.mcpGrants.map(grant => ({ ...grant })),
     }
   }
 
@@ -1328,23 +1552,27 @@ export class RemoteHub {
     expectedRevision: number,
     grants: readonly ExecutionGrant[],
     environmentGrants: readonly EnvironmentGrant[] = this.environmentGrants,
-  ): { revision: number; grants: ExecutionGrant[]; environmentGrants: EnvironmentGrant[] } {
+    mcpGrants: readonly McpGrant[] = this.mcpGrants,
+  ): { revision: number; grants: ExecutionGrant[]; environmentGrants: EnvironmentGrant[]; mcpGrants: McpGrant[] } {
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision !== this.authorizationRevision) {
       throw new Error('execution authorization revision conflict')
     }
     validateExecutionGrants(grants)
     validateEnvironmentGrants(environmentGrants)
+    validateMcpGrants(mcpGrants)
     const nextGrants = grants.map(grant => ({ ...grant, mode: grant.mode ?? 'always', capabilities: [...grant.capabilities] }))
     const nextEnvironmentGrants = environmentGrants.map(grant => ({ ...grant,
       ...(grant.preapprovedOperations === undefined ? {} : {
         preapprovedOperations: grant.preapprovedOperations.map(operation => ({ ...operation })),
       }),
     }))
+    const nextMcpGrants = mcpGrants.map(grant => ({ ...grant }))
     const nextRevision = this.authorizationRevision + 1
     if (!Number.isSafeInteger(nextRevision)) throw new RangeError('execution authorization revision exceeded the safe integer range')
-    if (this.authorizationFile !== undefined) writeAuthorizationFile(this.authorizationFile, nextRevision, nextGrants, nextEnvironmentGrants)
+    if (this.authorizationFile !== undefined) writeAuthorizationFile(this.authorizationFile, nextRevision, nextGrants, nextEnvironmentGrants, nextMcpGrants)
     this.authorizationGrants = nextGrants
     this.environmentGrants = nextEnvironmentGrants
+    this.mcpGrants = nextMcpGrants
     this.authorizationRevision = nextRevision
     return this.authorizationSnapshot()
   }
@@ -1383,6 +1611,10 @@ export class RemoteHub {
   /** Install the DSH approval adapter for delegate and one-time user decisions. */
   setEnvironmentApprovalProvider(provider: EnvironmentApprovalProvider): void {
     this.environmentApprovalProvider = provider
+  }
+
+  setMcpApprovalProvider(provider: McpApprovalProvider): void {
+    this.mcpApprovalProvider = provider
   }
 
   close(): void {
@@ -1471,7 +1703,7 @@ function equalSecret(expected: string, supplied: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right)
 }
 
-function readAuthorizationFile(path: string): { revision: number; grants: ExecutionGrant[]; environmentGrants?: EnvironmentGrant[] } | undefined {
+function readAuthorizationFile(path: string): { revision: number; grants: ExecutionGrant[]; environmentGrants?: EnvironmentGrant[]; mcpGrants?: McpGrant[] } | undefined {
   try {
     if (!existsSync(path)) return undefined
     const value: unknown = JSON.parse(readFileSync(path, 'utf8'))
@@ -1480,23 +1712,26 @@ function readAuthorizationFile(path: string): { revision: number; grants: Execut
     const revision = record.revision ?? 0
     const grants = record.grants
     const environmentGrants = record.environmentGrants
+    const mcpGrants = record.mcpGrants
     if (!Number.isSafeInteger(revision) || (revision as number) < 0
-      || !Array.isArray(grants) || (environmentGrants !== undefined && !Array.isArray(environmentGrants))) {
+      || !Array.isArray(grants) || (environmentGrants !== undefined && !Array.isArray(environmentGrants))
+      || (mcpGrants !== undefined && !Array.isArray(mcpGrants))) {
       throw new Error('authorization file has invalid fields')
     }
     // Files written before typed grants existed have no field. An explicit empty list still overrides profile defaults.
     return { revision: revision as number, grants: grants as ExecutionGrant[],
-      ...(environmentGrants === undefined ? {} : { environmentGrants: environmentGrants as EnvironmentGrant[] }) }
+      ...(environmentGrants === undefined ? {} : { environmentGrants: environmentGrants as EnvironmentGrant[] }),
+      ...(mcpGrants === undefined ? {} : { mcpGrants: mcpGrants as McpGrant[] }) }
   } catch (error) {
     throw new Error(`unable to load authorization file ${path}: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
 
 function writeAuthorizationFile(path: string, revision: number, grants: readonly ExecutionGrant[],
-  environmentGrants: readonly EnvironmentGrant[]): void {
+  environmentGrants: readonly EnvironmentGrant[], mcpGrants: readonly McpGrant[]): void {
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`
   try {
-    writeFileSync(temporary, `${JSON.stringify({ revision, grants, environmentGrants }, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
+    writeFileSync(temporary, `${JSON.stringify({ revision, grants, environmentGrants, mcpGrants }, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
     renameSync(temporary, path)
   } catch (error) {
     rmSync(temporary, { force: true })

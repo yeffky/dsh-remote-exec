@@ -1,6 +1,6 @@
 # Tasks
 
-实施状态：Windows typed Agent、本地 MCP stdio bridge、固定 `jianying-draft-mcp` adapter 与 Electron 管理端已有实现。候选源码固定到 commit `bbdc5b2bf8bc7d9ac2ec3184770fcfd8c6976731`；目标 Windows 机器尚未确认剪映版本或 provider 安装，实际 schema 指纹和目标机兼容性仍待审核，因此 capability 当前不能启用。Android 前台 inbox、UnifiedPush connector、Hub 注册 API、artifact 存储与 Web Push sender 也已有实现；Android 构建、ntfy 部署和真机验收未完成。下方任务复合了实现与验收条件，未勾选项表示验收尚未完成，不代表相关源码一定不存在。剪映首个里程碑是在新建草稿目录生成可打开预览的可编辑草稿；导出和手机交付留待后续验收。Hub 插件、Windows Electron Agent 和 Android App 是独立部署单元。
+实施状态：Windows typed Agent、本地 MCP stdio bridge、配置驱动的通用 MCP 网关与 Electron 映射界面已实现。剪映专用 adapter 仍保留为一个 provider 接入方式。候选 `jianying-draft-mcp` 源码固定到 commit `bbdc5b2bf8bc7d9ac2ec3184770fcfd8c6976731`；目标 Windows 机器尚未完成剪映版本兼容、provider 源码与依赖复核或安装，因此剪映 capability 当前不能启用。Android 前台 inbox、UnifiedPush connector、Hub 注册 API、artifact 存储与 Web Push sender 也已有实现；Android 构建、ntfy 部署和真机验收未完成。下方任务复合了实现与验收条件，未勾选项表示验收尚未完成，不代表相关源码一定不存在。剪映首个里程碑是在新建草稿目录生成可打开预览的可编辑草稿；导出和手机交付留待后续验收。Hub 插件、Windows Electron Agent 和 Android App 是独立部署单元。
 
 ## 1. Typed host protocol and Hub readiness
 
@@ -15,9 +15,9 @@
 - [x] 2.3 Add provider health probing, per-provider availability updates, and interactive-session status reporting; verify one failed provider does not withdraw unrelated providers and UI-dependent operations report blocked state when unavailable (Windows host reports session availability, Windows host identifies interactive-session limitations).
 - [x] 2.4 Enforce current Hub authorization before each adapter dispatch and local confirmation for operations requiring it; verify denied and stale-revision requests never reach the MCP provider (Windows operation authorization is device scoped).
 - [x] 2.5 Add Windows Agent operator documentation and focused protocol/provider tests; verify setup, sign-in startup, provider configuration, and recovery instructions on a supported Windows host (Windows execution host).
-- [ ] 2.6 将审核过的 MCP 工具绑定到稳定的剪映 operation ID，增加明确的输入/输出校验和本地 schema 指纹；验证未登记工具、额外输入字段、工具缺失和 schema 漂移都会在 `tools/call` 前失败关闭（Windows MCP 工具必须经过本地审核和固定映射）。
+- [x] 2.6 实现配置驱动的通用 MCP stdio 网关，将本机审核的工具映射到稳定的 capability/operation ID；支持 operation 输入/输出 schema、JSON Pointer/常量/受限路径参数绑定和输出投影，并在每次调用前核对工具 schema 指纹。验证未登记工具、额外输入字段、错误映射、工具缺失和 schema 漂移均失败关闭（Windows MCP 网关只执行本地显式映射的工具）。
 - [ ] 2.7 只使用已授权媒体引用和任务专属暂存区实现首个剪映草稿 operation；验证生成的可编辑草稿能在目标剪映客户端打开，且源素材/已有草稿未改变（剪映草稿与源工程隔离、剪映媒体访问必须使用获准的引用）。
-- [ ] 2.8 增加 adapter 专项测试，并更新 Windows provider 配置指南，说明候选版本、隔离安装、工具映射、媒体根目录和恢复步骤；验证文档步骤可复现已审核的本地 provider，测试覆盖 schema 漂移、路径拒绝和草稿隔离（Windows MCP 工具必须经过本地审核和固定映射、剪映草稿与源工程隔离、剪映媒体访问必须使用获准的引用）。
+- [ ] 2.8 增加通用网关及剪映 adapter 专项测试，并更新 Windows provider 配置指南，说明 provider 审核、工具映射、输入/输出 schema、参数/输出映射、媒体与工作目录根路径和恢复步骤；验证文档步骤可复现已审核的本地 provider，测试覆盖 schema 漂移、路径拒绝和草稿隔离（Windows MCP 网关只执行本地显式映射的工具、剪映草稿与源工程隔离、剪映媒体访问必须使用获准的引用）。
 
 ## 3. Durable Hub delivery and artifact service
 

@@ -7,35 +7,30 @@ import { promisify } from 'node:util'
 import WebSocket from 'ws'
 import { CapabilityRegistry, type LocalCapabilityDefinition, type LocalCapabilityProvider } from './capability-registry.ts'
 import { McpStdioClient, type McpStdioConfig } from './mcp-stdio.ts'
-import { createJianyingDraftProvider, type JianyingDraftAdapterConfig } from './jianying-draft-adapter.ts'
+import { createMcpGatewayProvider, validateMcpGatewayOperationConfig, type McpGatewayCapabilityConfig, type McpGatewayOperationConfig } from './mcp-gateway.ts'
+import { createJianyingEditProvider, type JianyingEditAdapterConfig } from './jianying-edit-adapter.ts'
+import { McpDeviceAggregator } from './mcp-aggregator.ts'
 import { CAPABILITY_SCHEMA_VERSION, type CapabilityInputKind, type CapabilityOutputKind, type EnvironmentSummary, type OperationDescriptor } from '../shared/capabilities.ts'
 import { environmentSummaryDigest } from '../shared/capabilities.ts'
-import { Events, Methods, PROTOCOL_VERSION, event, failure, parse, request as rpcRequest, result } from '../shared/protocol.ts'
-import type { EnvironmentInvokeParams, JsonValue } from '../shared/protocol.ts'
+import { normalizeJsonSchema } from '../shared/json-schema.ts'
+import { Events, Methods, ProtocolFeatures, PROTOCOL_VERSION, event, failure, parse, request as rpcRequest, result } from '../shared/protocol.ts'
+import type { EnvironmentInvokeParams, JsonValue, McpToolCallParams, McpToolCancelParams } from '../shared/protocol.ts'
 
 const execFileAsync = promisify(execFile)
 const RECONNECT_MIN_MS = 1_000
 const RECONNECT_MAX_MS = 30_000
 
-interface WindowsOperationConfig extends OperationDescriptor {
-  readonly mcpTool: string
-  readonly schemaHash?: string
-  readonly enabled?: boolean
-}
-
-interface WindowsCapabilityConfig {
-  readonly id: string
-  readonly version: string
-  readonly operations: readonly WindowsOperationConfig[]
-  readonly enabled?: boolean
-}
+type WindowsOperationConfig = McpGatewayOperationConfig
+type WindowsCapabilityConfig = McpGatewayCapabilityConfig
 
 interface WindowsProviderConfig {
   readonly id: string
   readonly mcp: McpStdioConfig
   readonly requiresInteractiveDesktop: boolean
   readonly capabilities: readonly WindowsCapabilityConfig[]
-  readonly jianyingDraft?: JianyingDraftAdapterConfig
+  readonly sandbox?: { readonly assetRoot?: string; readonly workspaceRoot?: string }
+  readonly exposedTools?: readonly string[]
+  readonly jianyingEdit?: JianyingEditAdapterConfig
   readonly enabled?: boolean
 }
 
@@ -116,6 +111,7 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
   if (process.platform !== 'win32') throw new Error('Windows Agent can run only on Windows')
   const registry = new CapabilityRegistry()
   const mcpClients = new Map<string, McpStdioClient>()
+  const aggregatorServers: Array<{ id: string; enabled: boolean; allowedTools: readonly string[]; client: McpStdioClient }> = []
   registry.register(createWindowsLocalProvider())
   for (const configuredProvider of config.providers) {
     if (configuredProvider.enabled === false) continue
@@ -126,14 +122,21 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
         .map(capability => ({ ...capability, operations: capability.operations.filter(operation => operation.enabled !== false) }))
         .filter(capability => capability.operations.length > 0),
     }
-    if (provider.jianyingDraft === undefined && provider.capabilities.length === 0) continue
+    if (provider.jianyingEdit === undefined && provider.capabilities.length === 0 && (provider.exposedTools?.length ?? 0) === 0) continue
     const client = new McpStdioClient(provider.mcp)
     mcpClients.set(provider.id, client)
-    registry.register(provider.jianyingDraft === undefined
-      ? createMcpProvider(provider, client)
-      : createJianyingDraftProvider(provider.id, client, provider.jianyingDraft,
-        async () => await probeInteractiveDesktop() === 'ready'))
+    if ((provider.exposedTools?.length ?? 0) > 0) {
+      aggregatorServers.push({ id: provider.id, enabled: true, allowedTools: provider.exposedTools!, client })
+    }
+    const probeDesktop = async (): Promise<boolean> => await probeInteractiveDesktop() === 'ready'
+    if (provider.jianyingEdit !== undefined) {
+      registry.register(createJianyingEditProvider(provider.id, client, provider.jianyingEdit, probeDesktop))
+    } else if (provider.capabilities.length > 0) {
+      registry.register(createMcpGatewayProvider(provider, client, probeDesktop,
+        async (capability, operation) => await showLocalApproval(provider.id, capability, operation)))
+    }
   }
+  const mcpAggregator = new McpDeviceAggregator(aggregatorServers)
   let stopped = false
   let socket: WebSocket | undefined
   let retryTimer: NodeJS.Timeout | undefined
@@ -167,6 +170,7 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
     current.on('close', (code, rawReason) => {
       if (socket !== current) return
       socket = undefined
+      mcpAggregator.cancelAll()
       if (readinessTimer !== undefined) clearTimeout(readinessTimer)
       readinessTimer = undefined
       const closeReason = rawReason.toString('utf8')
@@ -198,6 +202,7 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
       send(event(Events.Ready, {
         protocolVersion: PROTOCOL_VERSION,
         hostRole: 'typed',
+        features: [ProtocolFeatures.McpToolsV1],
         deviceId: config.deviceId,
         platform: 'win32',
         pid: process.pid,
@@ -265,6 +270,31 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
           send(result(id, { cancelled: registry.cancel(invocationId) }))
           break
         }
+        case Methods.McpToolsList: {
+          send(result(id, await mcpAggregator.listTools()))
+          break
+        }
+        case Methods.McpToolCall: {
+          const invocation = readMcpToolCall(params)
+          const startedAt = Date.now()
+          writeAgentLog(config, 'MCP tool call started', `invocation=${invocation.invocationId} server=${invocation.serverId} tool=${invocation.toolName}`)
+          try {
+            const output = await mcpAggregator.callTool(invocation)
+            writeAgentLog(config, 'MCP tool call succeeded', `invocation=${invocation.invocationId} server=${invocation.serverId} tool=${invocation.toolName} durationMs=${Date.now() - startedAt}`)
+            send(result(id, output))
+          } catch (error) {
+            writeAgentLog(config, 'MCP tool call failed', `invocation=${invocation.invocationId} server=${invocation.serverId} tool=${invocation.toolName} durationMs=${Date.now() - startedAt} reason=${safeError(error)}`)
+            throw error
+          }
+          break
+        }
+        case Methods.McpToolCancel: {
+          const cancellation = readMcpToolCancel(params)
+          const cancelled = mcpAggregator.cancel(cancellation.invocationId)
+          writeAgentLog(config, 'MCP tool call cancellation', `invocation=${cancellation.invocationId} cancelled=${cancelled}`)
+          send(result(id, { cancelled }))
+          break
+        }
         default:
           send(failure(id, 'unsupported typed operation method'))
       }
@@ -280,6 +310,7 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
     if (refreshTimer !== undefined) clearInterval(refreshTimer)
     if (readinessTimer !== undefined) clearTimeout(readinessTimer)
     registry.cancelAll()
+    mcpAggregator.cancelAll()
     socket?.close(1000, 'agent stopped')
     await Promise.all([...mcpClients.values()].map(client => client.close().catch(() => {})))
     reportStatus('stopped')
@@ -318,52 +349,21 @@ function createWindowsLocalProvider(): LocalCapabilityProvider {
   return { id: 'dsh.windows.local', capabilities: [environment, desktop] }
 }
 
-function createMcpProvider(config: WindowsProviderConfig, client: McpStdioClient): LocalCapabilityProvider {
-  return {
-    id: config.id,
-    capabilities: config.capabilities.map(capability => {
-      const operations: OperationDescriptor[] = capability.operations.map(({ mcpTool: _mcpTool, schemaHash: _schemaHash,
-        enabled: _enabled, ...descriptor }) => descriptor)
-      const bindings = new Map(capability.operations.map(operation => [operation.id, operation]))
-      return {
-        id: capability.id,
-        version: capability.version,
-        inputKinds: [...new Set(operations.map(operation => operation.input))] as CapabilityInputKind[],
-        outputKinds: [...new Set(operations.map(operation => operation.output))] as CapabilityOutputKind[],
-        operations,
-        probe: async () => {
-          if (config.requiresInteractiveDesktop && await probeInteractiveDesktop() !== 'ready') {
-            return { status: 'blocked', reason: 'desktop-session-unavailable' }
-          }
-          const tools = await client.tools()
-          const allConfiguredToolsAvailable = [...bindings.values()].every(operation => tools.has(operation.mcpTool))
-          if (!allConfiguredToolsAvailable) return { status: 'unavailable', reason: 'configured-mcp-tool-unavailable' }
-          const schemasMatch = await Promise.all([...bindings.values()].map(async operation =>
-            operation.schemaHash === undefined || await client.toolInputSchemaHash(operation.mcpTool) === operation.schemaHash))
-          return schemasMatch.every(Boolean)
-            ? { status: 'ready' }
-            : { status: 'blocked', reason: 'configured-mcp-tool-schema-changed' }
-        },
-        handlers: Object.fromEntries([...bindings].map(([id, operation]) => [id,
-          (input, signal) => client.callTool(operation.mcpTool, input, signal, operation.limits.timeoutMs),
-        ])),
-        authorizeLocally: async operation => showLocalApproval(config.id, capability.id, operation.id),
-      }
-    }),
-  }
-}
-
 async function probeInteractiveDesktop(): Promise<'ready' | 'desktop-session-unavailable'> {
-  if (process.env.SESSIONNAME === undefined || process.env.SESSIONNAME.toLowerCase() === 'services') return 'desktop-session-unavailable'
   const script = `$source = @'
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class DshDesktopProbe {
+  [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr GetProcessWindowStation();
   [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
   [DllImport("user32.dll", SetLastError=true)] public static extern bool CloseDesktop(IntPtr desktop);
   [DllImport("user32.dll", SetLastError=true)] public static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder info, uint length, out uint needed);
   public static bool IsDefaultDesktop() {
+    IntPtr station = GetProcessWindowStation();
+    if (station == IntPtr.Zero) return false;
+    uint stationNameLength; var stationName = new StringBuilder(128);
+    if (!GetUserObjectInformation(station, 2, stationName, 128, out stationNameLength) || stationName.ToString() != "WinSta0") return false;
     IntPtr desktop = OpenInputDesktop(0, false, 1);
     if (desktop == IntPtr.Zero) return false;
     try { uint needed; var name = new StringBuilder(128); return GetUserObjectInformation(desktop, 2, name, 128, out needed) && name.ToString() == "Default"; }
@@ -399,6 +399,11 @@ async function showLocalApproval(provider: string, capability: string, operation
 function readProviderConfig(value: unknown, index: number): WindowsProviderConfig {
   if (!isRecord(value) || typeof value.id !== 'string' || typeof value.mcp !== 'object' || value.mcp === null
     || !Array.isArray(value.capabilities)) throw new TypeError(`invalid Windows provider at index ${index}`)
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value.id)) throw new TypeError(`invalid Windows provider ID at index ${index}`)
+  const exposedTools = value.exposedTools === undefined ? [] : value.exposedTools
+  if (!Array.isArray(exposedTools) || exposedTools.length > 256
+    || !exposedTools.every(tool => typeof tool === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(tool))
+    || new Set(exposedTools).size !== exposedTools.length) throw new TypeError(`invalid exposed MCP tools for ${value.id}`)
   const mcp = value.mcp as Record<string, unknown>
   if (typeof mcp.command !== 'string' || !isAbsolute(mcp.command) || !Array.isArray(mcp.args)
     || !mcp.args.every(argument => typeof argument === 'string')) throw new TypeError(`invalid MCP process config for ${value.id}`)
@@ -407,46 +412,50 @@ function readProviderConfig(value: unknown, index: number): WindowsProviderConfi
   const capabilities = value.capabilities.map((entry, capabilityIndex) => readCapabilityConfig(entry, `${value.id}[${capabilityIndex}]`))
   if (typeof value.requiresInteractiveDesktop !== 'boolean') throw new TypeError(`requiresInteractiveDesktop must be configured for ${value.id}`)
   if (value.enabled !== undefined && typeof value.enabled !== 'boolean') throw new TypeError(`invalid enabled state for ${value.id}`)
-  let jianyingDraft: JianyingDraftAdapterConfig | undefined
+  let sandbox: WindowsProviderConfig['sandbox']
+  if (value.sandbox !== undefined) {
+    if (!isRecord(value.sandbox) || Object.keys(value.sandbox).some(key => !['assetRoot', 'workspaceRoot'].includes(key))) {
+      throw new TypeError(`invalid MCP sandbox roots for ${value.id}`)
+    }
+    const readRoot = (root: unknown, name: string): string | undefined => {
+      if (root === undefined) return undefined
+      if (typeof root !== 'string' || !isAbsolute(root)) throw new TypeError(`${name} must be an absolute path for ${value.id}`)
+      const canonical = realpathSync(root)
+      if (!statSync(canonical).isDirectory()) throw new TypeError(`${name} must be an existing directory for ${value.id}`)
+      return canonical
+    }
+    const assetRoot = readRoot(value.sandbox.assetRoot, 'MCP assetRoot')
+    const workspaceRoot = readRoot(value.sandbox.workspaceRoot, 'MCP workspaceRoot')
+    if (assetRoot !== undefined && workspaceRoot !== undefined && pathsOverlap(assetRoot, workspaceRoot)) {
+      throw new TypeError(`MCP assetRoot and workspaceRoot must be separate for ${value.id}`)
+    }
+    sandbox = { ...(assetRoot === undefined ? {} : { assetRoot }), ...(workspaceRoot === undefined ? {} : { workspaceRoot }) }
+  }
+  let jianyingEdit: JianyingEditAdapterConfig | undefined
   if (value.adapter !== undefined) {
-    if (value.adapter !== 'jianying-draft-mcp' || capabilities.length !== 0 || value.requiresInteractiveDesktop !== true
-      || !isRecord(value.jianyingDraft)) {
+    if (capabilities.length !== 0 || value.requiresInteractiveDesktop !== true) {
       throw new TypeError(`invalid fixed Windows adapter configuration for ${value.id}`)
     }
-    const adapter = value.jianyingDraft
-    if (typeof adapter.assetRoot !== 'string' || !isAbsolute(adapter.assetRoot) || !isRecord(adapter.toolSchemaHashes)) {
-      throw new TypeError(`invalid Jianying adapter paths or schema fingerprints for ${value.id}`)
-    }
-    const assetRoot = realpathSync(adapter.assetRoot)
-    if (!statSync(assetRoot).isDirectory()) throw new TypeError(`Jianying asset root is not a directory for ${value.id}`)
-    const configuredEnv = isStringRecord(mcp.env) ? mcp.env : undefined
-    const configuredRoot = configuredEnv?.['JIANYING_ASSET_ROOT']
-    if (typeof configuredRoot !== 'string' || !isAbsolute(configuredRoot)
-      || realpathSync(configuredRoot).toLowerCase() !== assetRoot.toLowerCase()) {
-      throw new TypeError(`Jianying MCP asset root must match the adapter root for ${value.id}`)
-    }
-    const workspace = configuredEnv?.['JIANYING_WORKSPACE']
-    const draftRoot = configuredEnv?.['JIANYING_DRAFT_ROOT']
-    if (typeof workspace !== 'string' || !isAbsolute(workspace) || typeof draftRoot !== 'string' || !isAbsolute(draftRoot)
-      || pathsOverlap(assetRoot, resolve(workspace)) || pathsOverlap(assetRoot, resolve(draftRoot))) {
-      throw new TypeError(`Jianying workspace and draft directory must be separate from the media root for ${value.id}`)
-    }
-    const toolSchemaHashes = adapter.toolSchemaHashes
-    const readHash = (key: string): string => {
-      const hash = toolSchemaHashes[key]
-      if (typeof hash !== 'string' || !/^sha256-[a-f0-9]{64}$/.test(hash)) {
-        throw new TypeError(`Jianying MCP schema fingerprints must be reviewed for ${value.id}`)
+    if (value.adapter === 'jianying-edit-mcp' && isRecord(value.jianyingEdit)) {
+      const adapter = value.jianyingEdit
+      if (typeof adapter.assetRoot !== 'string' || typeof adapter.workspaceRoot !== 'string'
+        || typeof adapter.draftRoot !== 'string' || !isRecord(adapter.toolSchemaHashes)) {
+        throw new TypeError(`invalid Jianying edit adapter roots or schema fingerprints for ${value.id}`)
       }
-      return hash
-    }
-    jianyingDraft = {
-      assetRoot,
-      toolSchemaHashes: {
-        getCapabilities: readHash('getCapabilities'),
-        validatePlan: readHash('validatePlan'),
-        createDraft: readHash('createDraft'),
-        installDraft: readHash('installDraft'),
-      },
+      const assetRoot = readExistingDirectory(adapter.assetRoot, 'Jianying asset root', value.id)
+      const workspaceRoot = readExistingDirectory(adapter.workspaceRoot, 'Jianying workspace root', value.id)
+      const draftRoot = readExistingDirectory(adapter.draftRoot, 'Jianying draft root', value.id)
+      if (pathsOverlap(assetRoot, workspaceRoot) || pathsOverlap(assetRoot, draftRoot)
+        || pathsOverlap(workspaceRoot, draftRoot)) {
+        throw new TypeError(`Jianying asset, workspace, and draft roots must be separate for ${value.id}`)
+      }
+      const buildTool = adapter.toolSchemaHashes.build
+      if (typeof buildTool !== 'string' || !/^sha256-[a-f0-9]{64}$/.test(buildTool)) {
+        throw new TypeError(`Jianying edit MCP schema fingerprints must be reviewed for ${value.id}`)
+      }
+      jianyingEdit = { assetRoot, workspaceRoot, draftRoot, buildToolSchemaHash: buildTool }
+    } else {
+      throw new TypeError(`invalid fixed Windows adapter configuration for ${value.id}`)
     }
   }
   return {
@@ -459,9 +468,18 @@ function readProviderConfig(value: unknown, index: number): WindowsProviderConfi
     },
     requiresInteractiveDesktop: value.requiresInteractiveDesktop,
     capabilities,
+    ...(exposedTools.length === 0 ? {} : { exposedTools: exposedTools as string[] }),
+    ...(sandbox === undefined ? {} : { sandbox }),
     enabled: value.enabled !== false,
-    ...(jianyingDraft === undefined ? {} : { jianyingDraft }),
+    ...(jianyingEdit === undefined ? {} : { jianyingEdit }),
   }
+}
+
+function readExistingDirectory(value: unknown, label: string, providerId: string): string {
+  if (typeof value !== 'string' || !isAbsolute(value)) throw new TypeError(`${label} must be an absolute path for ${providerId}`)
+  const canonical = realpathSync(value)
+  if (!statSync(canonical).isDirectory()) throw new TypeError(`${label} must be an existing directory for ${providerId}`)
+  return canonical
 }
 
 function readCapabilityConfig(value: unknown, path: string): WindowsCapabilityConfig {
@@ -472,8 +490,7 @@ function readCapabilityConfig(value: unknown, path: string): WindowsCapabilityCo
     if (!isRecord(entry) || typeof entry.mcpTool !== 'string') throw new TypeError(`missing MCP tool mapping: ${path}.operations[${index}]`)
     const { mcpTool, ...descriptor } = entry
     if (typeof descriptor.id !== 'string' || typeof descriptor.version !== 'string'
-      || !['json', 'text', 'binary-reference'].includes(String(descriptor.input))
-      || !['json', 'text', 'binary-reference', 'artifact-reference'].includes(String(descriptor.output))
+      || descriptor.input !== 'json' || descriptor.output !== 'json'
       || typeof descriptor.idempotent !== 'boolean' || typeof descriptor.cancellable !== 'boolean'
       || !Array.isArray(descriptor.sideEffects) || !descriptor.sideEffects.every(item => typeof item === 'string')
       || !['none', 'local', 'user'].includes(String(descriptor.approval)) || !isRecord(descriptor.limits)) {
@@ -486,7 +503,13 @@ function readCapabilityConfig(value: unknown, path: string): WindowsCapabilityCo
       && (typeof descriptor.schemaHash !== 'string' || !/^sha256-[a-f0-9]{64}$/.test(descriptor.schemaHash))) {
       throw new TypeError(`invalid MCP schema fingerprint: ${path}.operations[${index}]`)
     }
-    return { ...descriptor, mcpTool } as WindowsOperationConfig
+    const inputSchema = descriptor.inputSchema === undefined ? undefined : normalizeJsonSchema(descriptor.inputSchema, `${path}.operations[${index}].inputSchema`)
+    const outputSchema = descriptor.outputSchema === undefined ? undefined : normalizeJsonSchema(descriptor.outputSchema, `${path}.operations[${index}].outputSchema`)
+    if (inputSchema !== undefined && inputSchema.type !== 'object' || outputSchema !== undefined && outputSchema.type !== 'object') {
+      throw new TypeError(`MCP operation schemas must describe JSON objects: ${path}.operations[${index}]`)
+    }
+    return validateMcpGatewayOperationConfig({ ...descriptor, ...(inputSchema === undefined ? {} : { inputSchema }),
+      ...(outputSchema === undefined ? {} : { outputSchema }), mcpTool }, `${path}.operations[${index}]`)
   })
   if (operations.length === 0 || new Set(operations.map(operation => operation.id)).size !== operations.length
     || new Set(operations.map(operation => operation.mcpTool)).size !== operations.length) {
@@ -506,6 +529,50 @@ function readManifestRequest(value: unknown): { snapshotId: string; provider: st
 function readInvocationId(value: unknown): string {
   if (!isRecord(value) || !isValidId(value.invocationId)) throw new TypeError('invalid environment invocation ID')
   return value.invocationId
+}
+
+function readMcpToolCall(value: unknown): McpToolCallParams {
+  if (!isRecord(value) || !isValidId(value.invocationId) || typeof value.catalogVersion !== 'string'
+    || !/^sha256-[a-f0-9]{64}$/.test(value.catalogVersion)
+    || typeof value.serverId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value.serverId)
+    || typeof value.toolName !== 'string' || value.toolName.length > 256
+    || typeof value.schemaHash !== 'string' || !/^sha256-[a-f0-9]{64}$/.test(value.schemaHash)
+    || !isRecord(value.arguments) || !isJsonRecord(value.arguments)
+    || !Number.isSafeInteger(value.timeoutMs) || Number(value.timeoutMs) < 1 || Number(value.timeoutMs) > 600_000) {
+    throw new TypeError('invalid MCP tool call request')
+  }
+  const authorization = readMcpAuthorization(value.authorization)
+  return {
+    invocationId: value.invocationId,
+    catalogVersion: value.catalogVersion,
+    serverId: value.serverId,
+    toolName: value.toolName,
+    schemaHash: value.schemaHash,
+    arguments: value.arguments,
+    authorization,
+    timeoutMs: Number(value.timeoutMs),
+  }
+}
+
+function readMcpToolCancel(value: unknown): McpToolCancelParams {
+  if (!isRecord(value) || !isValidId(value.invocationId)) throw new TypeError('invalid MCP cancellation request')
+  return { invocationId: value.invocationId, authorization: readMcpAuthorization(value.authorization) }
+}
+
+function readMcpAuthorization(value: unknown): McpToolCallParams['authorization'] {
+  if (!isRecord(value) || value.version !== 1 || !Number.isSafeInteger(value.revision) || Number(value.revision) < 0
+    || (value.decision !== 'grant' && value.decision !== 'allowed-once')
+    || (value.policy !== 'always' && value.policy !== 'delegate' && value.policy !== 'ask')
+    || typeof value.reference !== 'string' || value.reference.length === 0 || value.reference.length > 256) {
+    throw new TypeError('invalid MCP authorization context')
+  }
+  return {
+    version: 1,
+    revision: Number(value.revision),
+    decision: value.decision,
+    policy: value.policy,
+    reference: value.reference,
+  }
 }
 
 function readEnvironmentInvocation(value: unknown): EnvironmentInvokeParams {

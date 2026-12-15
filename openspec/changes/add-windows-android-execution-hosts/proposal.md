@@ -6,7 +6,7 @@
 
 ## What Changes
 
-- 新增 Windows 用户会话执行宿主，通过登录触发启动，使用现有 WebSocket 与 typed capability 协议；不提供 Windows Bash 或通用 PowerShell 能力。以固定 MCP adapter 接入 Windows provider，剪映作为首个桌面 provider。先盘点目标 Windows 上实际可用的 MCP server 和工具 schema，再建立本地固定映射；不假定 CapCut 官方 Codex 插件提供可被任意 Router 直连的公共 MCP endpoint。
+- 新增 Windows 用户会话执行宿主，通过登录触发启动，使用现有 WebSocket 与 typed capability 协议；不提供 Windows Bash 或通用 PowerShell 能力。以配置驱动的 MCP 网关接入本地 stdio provider，把经过审核的 MCP tool 固定映射到稳定 typed operation，并在本机校验 schema、参数映射和结果投影。剪映作为首个桌面 provider；不假定 CapCut 官方 Codex 插件提供可被任意 Router 直连的公共 MCP endpoint。
 - 剪映首期只要求在任务暂存区生成可编辑草稿，并能在目标剪映客户端打开检查预览；不覆盖源素材或已有草稿。成片导出、覆写、发布和手机交付属于后续独立验收，不作为本首期完成条件。
 - 新增 Android 移动交付 App，设备凭据保存在 Android Keystore；App 前台通过 HTTPS 访问 Hub，后台提醒使用 UnifiedPush。首个分发器为 ntfy Android，服务端可自托管；App 不提供 Shell、任意文件浏览或静默安装。
 - 新增云端 artifact 与待办交付能力，持久保存任务与 artifact 元数据；UnifiedPush 只唤醒 App 并显示最小提醒，用户打开 App 后重新鉴权、校验授权并领取。推送不表示设备在线或任务已送达。
@@ -18,7 +18,7 @@
 
 ### New Capabilities
 
-- `windows-execution-host`: Windows 用户会话连接、桌面健康状态和固定 MCP operation 的受控执行。
+- `windows-execution-host`: Windows 用户会话连接、桌面健康状态和经本地审核、配置映射及 schema 校验的 MCP operation 受控执行。
 - `artifact-delivery`: Hub 对 artifact、待处理交付、短期下载授权及最终回执的持久化管理。
 - `mobile-device-delivery`: Android 设备注册、待办领取、UnifiedPush 后台提醒、artifact 校验存储和本地确认。
 

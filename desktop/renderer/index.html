@@ -87,31 +87,39 @@
         </section>
 
         <section class="page" data-view="providers" hidden>
-          <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>新发现的工具默认不开放。先本机探测，再审核来源/副作用，固定映射并记录 schema 指纹后才可启用。</span></div>
-          <div class="section-title provider-heading"><div><h2>已登记 Provider</h2><p>一个 Provider 故障不会隐藏其他 Provider。</p></div><div class="button-row"><button class="button button-secondary" id="show-jianying-form" type="button">配置剪映 MCP</button><button class="button button-primary" id="show-provider-form" type="button">添加通用 Provider</button></div></div>
+          <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>每个 Provider 对应一个本机 MCP Server。可选择固定 operation 映射，或把明确允许的 MCP 工具加入设备聚合目录；新发现的工具默认不开放。</span></div>
+          <div class="section-title provider-heading"><div><h2>已登记 Provider</h2><p>一个 Provider 故障不会隐藏其他 Provider。</p></div><div class="button-row"><button class="button button-secondary" id="show-jianying-form" type="button">配置默认剪映 Provider</button><button class="button button-primary" id="show-provider-form" type="button">添加通用 Provider</button></div></div>
+          <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>剪映 Provider 默认提供且可配置。后续可将已审核的剪映工具加入聚合目录；本次保留现有固定 operation 映射以兼容当前云端。</span></div>
           <div id="provider-list" class="provider-list"><p class="empty-state">尚未配置 MCP Provider。</p></div>
-          <form id="jianying-form" class="provider-form" hidden>
-            <div class="form-header"><div><h2 id="jianying-form-title">剪映草稿 MCP</h2><p>固定使用 jianying-draft-mcp v0.1.1；Agent 启动时自动启动 MCP，停止 Agent 时关闭。</p></div><button class="text-button" id="cancel-jianying" type="button">取消</button></div>
-            <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>提交时会检查固定工具和 schema，并重新审核目录权限；如果指定版本已安装，不会重复下载。</span></div>
-            <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span id="jianying-install-state">应用会在本机专用 Python 3.12 虚拟环境安装固定版本。只有点击下方按钮后才会下载并运行安装程序。</span></div>
+          <form id="jianying-edit-form" class="provider-form" hidden>
+              <div class="form-header"><div><h2 id="jianying-edit-title">配置剪映 Provider</h2><p>配置保存在本机加密设置中。固定 operation 保持兼容，MCP 工具只在明确列入清单后进入通用目录。</p></div><button class="text-button" id="cancel-jianying-edit" type="button">取消</button></div>
+              <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>固定 operation 使用 <code>jy_build</code> 兼容当前工作流。下方 allowlist 控制是否额外通过通用 MCP 目录暴露工具，清空时只保留固定 operation。</span></div>
             <div class="form-grid">
-              <div class="field field-wide"><span>允许读取的素材目录</span><div class="path-picker"><input id="jianying-asset-root" autocomplete="off" aria-label="允许读取的素材目录" placeholder="选择只包含允许素材的目录" /><button class="button button-secondary" type="button" data-jianying-directory="assetRoot">选择</button></div></div>
-              <div class="field field-wide"><span>MCP 工作目录</span><div class="path-picker"><input id="jianying-workspace" autocomplete="off" aria-label="MCP 工作目录" placeholder="选择独立于素材目录的工作目录" /><button class="button button-secondary" type="button" data-jianying-directory="workspace">选择</button></div></div>
-              <div class="field field-wide"><span>剪映草稿目录</span><div class="path-picker"><input id="jianying-draft-root" autocomplete="off" aria-label="剪映草稿目录" placeholder="选择剪映设置中的草稿目录" /><button class="button button-secondary" type="button" data-jianying-directory="draftRoot">选择</button></div></div>
-              <label class="field"><span>已核实的网络行为</span><select id="jianying-network"><option value="unknown">尚未核实</option><option value="none">确认不访问网络</option><option value="documented">确认仅访问已记录的域名</option></select></label>
+              <div class="field field-wide"><span>Python 解释器</span><div class="path-picker"><input name="command" autocomplete="off" required /><button class="button button-secondary" type="button" data-jianying-path="command">选择</button></div></div>
+              <label class="field field-wide"><span>MCP 参数</span><input value="-m jianying_edit_mcp.mcp_server" readonly /></label>
+              <div class="field field-wide"><span>MCP 工作目录</span><div class="path-picker"><input name="cwd" autocomplete="off" required /><button class="button button-secondary" type="button" data-jianying-path="cwd">选择</button></div></div>
+              <div class="field field-wide"><span>允许读取的素材目录</span><div class="path-picker"><input name="assetRoot" autocomplete="off" required /><button class="button button-secondary" type="button" data-jianying-path="assetRoot">选择</button></div></div>
+              <div class="field field-wide"><span>MCP 临时工作目录</span><div class="path-picker"><input name="workspaceRoot" autocomplete="off" required /><button class="button button-secondary" type="button" data-jianying-path="workspaceRoot">选择</button></div></div>
+              <div class="field field-wide"><span>剪映草稿目录</span><div class="path-picker"><input name="draftRoot" autocomplete="off" required /><button class="button button-secondary" type="button" data-jianying-path="draftRoot">选择</button></div></div>
+              <div class="field field-wide"><span>jy-draftc.exe</span><div class="path-picker"><input name="jyDraftc" autocomplete="off" required /><button class="button button-secondary" type="button" data-jianying-path="jyDraftc">选择</button></div></div>
+              <div class="field field-wide"><span>剪映引擎目录（含 videoeditor.dll）</span><div class="path-picker"><input name="jianyingDir" autocomplete="off" required /><button class="button button-secondary" type="button" data-jianying-path="jianyingDir">选择</button></div></div>
+                <label class="field field-wide"><span>通用目录允许暴露的剪映 MCP 工具（每行一个工具名）</span><textarea name="exposedTools" rows="4" placeholder="从本机探测结果中选择"></textarea><small>只输入已在本机审核过的 MCP 工具名。留空不会通过通用 MCP 目录暴露剪映工具。</small></label>
             </div>
-            <label class="check-row"><input id="jianying-review-confirmed" type="checkbox" /><span><strong>我已阅读项目来源、许可证、网络行为和副作用说明</strong><small>会在素材目录内读取媒体，并在剪映草稿目录创建新草稿；首期不导出、覆盖或删除项目。</small></span></label>
-            <div class="form-actions"><button class="button button-primary" id="setup-jianying" type="submit">安装、检查并配置</button><span id="jianying-setup-status" class="inline-status" aria-live="polite"></span></div>
+              <div class="form-actions"><button class="button button-secondary" id="inspect-jianying-provider" type="button">本机探测工具</button><button class="button button-primary" id="save-jianying-edit" type="submit">保存剪映 Provider</button><span id="jianying-edit-status" class="inline-status" aria-live="polite"></span></div>
+              <div id="jianying-discovered-tools" class="discovered-tools"></div>
           </form>
-          <form id="provider-form" class="provider-form" hidden>
-            <div class="form-header"><div><h2>添加 MCP Provider</h2><p>配置只保存在本机；环境变量值加密保存且不会回显。</p></div><button class="text-button" id="cancel-provider" type="button">取消</button></div>
+            <form id="provider-form" class="provider-form" hidden>
+              <div class="form-header"><div><h2 id="provider-form-title">添加 MCP Provider</h2><p id="provider-form-description">配置只保存在本机；环境变量值加密保存且不会回显。</p></div><button class="text-button" id="cancel-provider" type="button">取消</button></div>
             <div class="form-grid">
               <label class="field"><span>Provider ID</span><input name="id" placeholder="dsh.local.provider" required /></label>
-              <label class="field"><span>Capability ID</span><input name="capabilityId" placeholder="provider.capability" required /></label>
+              <label class="field"><span>Capability ID（仅固定映射需要）</span><input name="capabilityId" placeholder="provider.capability" /></label>
               <label class="field field-wide"><span>MCP 可执行文件绝对路径</span><input name="command" placeholder="C:\Tools\provider.exe" required /></label>
               <label class="field field-wide"><span>参数（JSON 字符串数组）</span><input name="args" value="[]" /></label>
               <label class="field field-wide"><span>工作目录（可选绝对路径）</span><input name="cwd" placeholder="C:\Work\provider" /></label>
               <label class="field field-wide"><span>环境变量（每行 NAME=value；保存后仅显示名称）</span><textarea name="env" rows="3" placeholder="PROVIDER_MODE=local"></textarea></label>
+              <label class="field field-wide"><span>素材根目录（可选，仅供显式 assetPath 映射使用）</span><div class="path-picker"><input name="assetRoot" placeholder="C:\Media" /><button class="button button-secondary" type="button" data-provider-directory="assetRoot">选择</button></div></label>
+              <label class="field field-wide"><span>工作区根目录（可选，用于暂存 JSON 和创建任务工作目录）</span><div class="path-picker"><input name="workspaceRoot" placeholder="C:\McpWork" /><button class="button button-secondary" type="button" data-provider-directory="workspaceRoot">选择</button></div></label>
+              <label class="field field-wide"><span>允许通过 MCP 聚合暴露的工具（每行一个工具名）</span><textarea name="exposedTools" rows="4" placeholder="search\nread_file"></textarea><small>仅本机明确列入的工具会显示给云端。可从下方本机探测结果添加。</small></label>
               <label class="field"><span>源码或发行来源</span><input name="reviewSource" placeholder="https://github.com/org/provider" /></label>
               <label class="field"><span>许可证</span><input name="reviewLicense" placeholder="MIT / Apache-2.0 / 内部程序" /></label>
               <label class="field"><span>网络访问</span><select name="reviewNetwork"><option value="unknown">尚未确认</option><option value="none">不访问网络</option><option value="documented">仅使用已记录的域名</option></select></label>
@@ -123,6 +131,30 @@
             <div id="discovered-tools" class="discovered-tools"></div>
             <div class="form-actions"><button class="button button-primary" type="submit">保存为本地 Provider</button></div>
           </form>
+          <dialog id="mapping-editor" class="mapping-dialog" aria-labelledby="mapping-title">
+            <form id="mapping-form">
+              <div class="form-header"><div><h2 id="mapping-title">配置 MCP operation 映射</h2><p id="mapping-tool-name"></p></div><button class="text-button" id="cancel-mapping" type="button">取消</button></div>
+              <div class="policy-note"><span class="note-icon" aria-hidden="true">i</span><span>输入 schema 是云端可见的稳定契约。argumentMap 将这些字段转换为 MCP 参数；outputMap 只选择返回给云端的字段。映射目录限制网关传入的路径，不能限制 MCP 子进程本身的 Windows 权限。</span></div>
+              <div class="form-grid">
+                <label class="field"><span>Capability ID</span><input name="capabilityId" required /></label>
+                <label class="field"><span>Capability 版本</span><input name="capabilityVersion" value="1" required /></label>
+                <label class="field"><span>稳定 Operation ID</span><input name="operationId" required /></label>
+                <label class="field"><span>Operation 版本</span><input name="operationVersion" value="1" required /></label>
+                <label class="field"><span>授权要求</span><select name="approval"><option value="none">由云端授权策略决定</option><option value="local" selected>每次本机确认</option><option value="user">每次云端用户审批</option></select></label>
+                <label class="field"><span>副作用标签（JSON 字符串数组）</span><input name="sideEffects" value='["provider-defined"]' /></label>
+                <label class="field field-wide"><span>Operation 输入 JSON Schema（所有 object 都须封闭）</span><textarea name="inputSchema" rows="10" required spellcheck="false"></textarea></label>
+                <label class="field field-wide"><span>Operation 输出 JSON Schema（所有 object 都须封闭）</span><textarea name="outputSchema" rows="10" required spellcheck="false"></textarea></label>
+                <label class="field field-wide"><span>参数映射 JSON（留空时直接传递输入）</span><small>示例为 <code>{"query":{"from":"/prompt"}}</code>。素材路径使用 <code>assetPath</code>，JSON 文件暂存使用 <code>jsonFile</code>，任务工作目录使用 <code>workspaceDirectory</code>。</small><textarea name="argumentMap" rows="5" spellcheck="false" placeholder='{"input":{"from":"/query"}}'></textarea></label>
+                <label class="field field-wide"><span>输出投影 JSON（留空时使用原始结构化输出）</span><small>只映射需要回传的字段，例如 <code>{"result":"/result"}</code>。本机路径与敏感字段会被拒绝。</small><textarea name="outputMap" rows="4" spellcheck="false" placeholder='{"result":"/result"}'></textarea></label>
+                <label class="field"><span>超时（毫秒）</span><input name="timeoutMs" type="number" min="1000" max="300000" step="1000" value="15000" /></label>
+                <label class="field"><span>最大输入字节</span><input name="maxInputBytes" type="number" min="1" max="1048576" value="65536" /></label>
+                <label class="field"><span>最大输出字节</span><input name="maxOutputBytes" type="number" min="1" max="1048576" value="65536" /></label>
+                <label class="check-row"><input name="idempotent" type="checkbox" /><span><strong>操作可安全重试</strong><small>仅在 provider 操作确实幂等时勾选。</small></span></label>
+                <label class="check-row"><input name="cancellable" type="checkbox" /><span><strong>操作支持取消</strong></span></label>
+              </div>
+              <div class="form-actions"><button class="button button-primary" type="submit">保存映射</button><span id="mapping-status" class="inline-status" aria-live="polite"></span></div>
+            </form>
+          </dialog>
         </section>
 
         <section class="page" data-view="startup" hidden>

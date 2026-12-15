@@ -18,7 +18,16 @@ export type AgentState = {
   startup: { enabled: boolean; supported: boolean }
   legacyConfigAvailable: boolean
   secureStorageAvailable: boolean
-  jianyingMcpInstalled: boolean
+  jianyingSettings: {
+    configured: boolean
+    command: string
+    cwd: string
+    assetRoot: string
+    workspaceRoot: string
+    draftRoot: string
+    jyDraftc: string
+    jianyingDir: string
+  }
 }
 
 /** The intentionally narrow Renderer-to-main-process control surface. */
@@ -28,15 +37,24 @@ export interface LocalAgentControl {
   start(): Promise<AgentState>
   stop(): Promise<AgentState>
   restart(): Promise<AgentState>
-  inspectProvider(provider: Record<string, unknown>): Promise<readonly { name: string; description?: string; inputSchemaHash?: string }[]>
-  chooseJianyingDirectory(field: 'assetRoot' | 'workspace' | 'draftRoot'): Promise<string | undefined>
-  setupJianying(input: {
+  inspectProvider(provider: Record<string, unknown>): Promise<readonly {
+    name: string
+    description?: string
+    inputSchemaHash?: string
+    inputSchema?: Readonly<Record<string, unknown>>
+    outputSchema?: Readonly<Record<string, unknown>>
+  }[]>
+  chooseProviderDirectory(field: 'assetRoot' | 'workspaceRoot'): Promise<string | undefined>
+  saveJianyingProvider(input: {
+    command: string
+    cwd: string
     assetRoot: string
-    workspace: string
+    workspaceRoot: string
     draftRoot: string
-    network: 'none' | 'documented'
-    reviewConfirmed: true
+    jyDraftc: string
+    jianyingDir: string
   }): Promise<{ saved: true; state: AgentState }>
+  chooseJianyingPath(field: 'command' | 'cwd' | 'assetRoot' | 'workspaceRoot' | 'draftRoot' | 'jyDraftc' | 'jianyingDir'): Promise<string | undefined>
   openLogs(): Promise<string>
   readLogs(): Promise<{ entries: string[] }>
   previewDiagnostics(): Promise<{ preview: string }>

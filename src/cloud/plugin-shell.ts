@@ -106,6 +106,39 @@ export function apply(ctx: Context, config: ConfigType): void {
       reference: `user approval: ${request.provider}/${request.capability}/${request.operation}`,
     }
   })
+  remoteHub.setMcpApprovalProvider(async (request, mode, revision) => {
+    if (request.sessionId === undefined) return undefined
+    const agent = ctx.agents.get(SessionId(request.sessionId))
+    if (agent === undefined) return undefined
+    if (mode === 'delegate') {
+      try {
+        const presets = ctx.get('permissionPresets') as { current(session: object): string } | undefined
+        if (presets?.current(agent.session) === 'auto') return {
+          version: 1, revision, decision: 'allowed-once', policy: 'delegate',
+          reference: `DSH Auto Review: ${request.serverId}/${request.toolName}`,
+        }
+      } catch (error) {
+        ctx.logger?.debug?.('dsh-remote-exec: MCP Auto Review is unavailable; escalating to user approval', String(error))
+      }
+    }
+    let outcome: Awaited<ReturnType<typeof ctx.approval.request>>
+    try {
+      outcome = await ctx.approval.request({
+        agent,
+        toolName: 'mcp.tool_call',
+        reason: `Remote MCP tool requires ${mode} approval.\nDevice: ${request.deviceId}\nTask: ${request.taskId}\nServer: ${request.serverId}\nTool: ${request.toolName}`,
+        ...request.signal === undefined ? {} : { signal: request.signal },
+      })
+    } catch (error) {
+      ctx.logger?.info?.('dsh-remote-exec: MCP tool approval failed', error instanceof Error ? error.message : String(error))
+      return undefined
+    }
+    if (outcome !== 'allowed-once' || remoteHub.authorizationSnapshot().revision !== revision) return undefined
+    return {
+      version: 1, revision, decision: 'allowed-once', policy: mode,
+      reference: `user approval: ${request.serverId}/${request.toolName}`,
+    }
+  })
 
   // Superagent already owns the canonical repository binding. Read it through
   // its optional SourceHost seam so a Superagent profile does not duplicate it.

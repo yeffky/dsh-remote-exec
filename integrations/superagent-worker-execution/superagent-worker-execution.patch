@@ -82,7 +82,7 @@ diff --git a/src/app/tools/worker-execution.ts b/src/app/tools/worker-execution.
 new file mode 100644
 --- /dev/null
 +++ b/src/app/tools/worker-execution.ts
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,107 @@
 +/** Ticket-scoped entry points to the optional dsh-remote-exec Hub. */
 +import { z } from 'zod'
 +import { tool, type Tool } from './tool.ts'
@@ -95,6 +95,13 @@ new file mode 100644
 +  invokeWorkerCapability(scope: { taskId: string; sessionId: string }, target: Target & {
 +    operation: string; input: Record<string, Json>
 +  }, signal: AbortSignal): Promise<unknown>
++  listWorkerMcpTools(scope: { taskId: string; sessionId: string }, deviceId: string, signal: AbortSignal): Promise<{
++    catalogVersion: string; tools: readonly { name: string; serverId: string; originalName: string; schemaHash: string; inputSchema: Readonly<Record<string, Json>>; description?: string }[]
++  }>
++  invokeWorkerMcpTool(scope: { taskId: string; sessionId: string }, target: {
++    deviceId: string; serverId: string; toolName: string; catalogVersion: string; schemaHash: string;
++    arguments: Record<string, Json>; timeoutMs: number
++  }, signal: AbortSignal): Promise<unknown>
 +}
 +
 +const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/)
@@ -104,6 +111,7 @@ new file mode 100644
 +  'Call execution_discover before using Bash or guessing whether an execution device is online.',
 +  'Use Bash for work that requires a remote Shell only when remoteShell.status is ready. A Shell outage does not make typed devices offline.',
 +  'For a task matching a typed capability, use execution_manifest then execution_invoke on that exact device, even if a Shell device is online.',
++  'For other device MCP tools, call execution_mcp_tools_list with the selected exact device ID, then execution_mcp_tool_call with the matching catalog version and schema hash.',
 +  'Use read, glob and grep for files in the Superagent worker workspace. That workspace does not include Windows media.',
 +  'For Jianying, use assets.list with an empty input for the configured root, or directory (relative), offset and limit for a page.',
 +  'Use discovered relative media paths for draft.create-preview. A draft ready for preview is not an exported video.',
@@ -123,6 +131,13 @@ new file mode 100644
 +  const requireHub = (): ExecutionHub => {
 +    const service = hub()
 +    if (!service) throw new Error('Worker execution tools require an updated dsh-remote-exec Hub')
++    return service
++  }
++  const requireMcpHub = (): ExecutionHub => {
++    const service = requireHub()
++    if (typeof service.listWorkerMcpTools !== 'function' || typeof service.invokeWorkerMcpTool !== 'function') {
++      throw new Error('Worker MCP tools require an updated dsh-remote-exec Hub')
++    }
 +    return service
 +  }
 +
@@ -148,10 +163,30 @@ new file mode 100644
 +    }),
 +    tool({
 +      name: 'execution_invoke',
-+      description: 'Run a declared typed operation under this Ticket. Copy the target and operation from discovery and manifest. For Jianying assets.list use {directory?, offset?, limit?}. For draft.create-preview supply {plan} with schema_version "1.0", name, assets [{id, path}], and a contiguous frame-aligned main track [{asset_id, source_start_us, target_start_us, duration_us}].',
++      description: 'Run a declared typed operation under this Ticket. Copy the target and operation from discovery and manifest. For Jianying assets.list use {directory?, offset?, limit?}. For draft.create-preview supply {plan} with schema_version "1.0", name, assets [{id, path}], and the primary timeline array under the exact field "main". Do not use "main_track". Asset IDs must be unique and contain only ASCII letters, digits, underscore, or hyphen. Keep the file extension in path and use the exact relative path returned by assets.list. Each main clip has asset_id, source_start_us, target_start_us, and duration_us. Use the plan fps or 30 fps by default. Main clips must be contiguous. Source start/end and target start/end must be frame boundaries, with duration_us equal to the difference between both source and target endpoints. assets.list returns file size but no media duration. Never guess a clip duration. Use reliable media metadata or ask the user for the usable time ranges before creating a plan.',
 +      schema: target.extend({ operation: identifier, input: z.record(z.string(), z.json()) }).strict(),
 +      execute: async ({ input, ...args }, signal) => await requireHub().invokeWorkerCapability(
 +        { taskId: options.taskId, sessionId: options.sessionId }, { ...args, input }, signal),
++    }),
++    tool({
++      name: 'execution_mcp_tools_list',
++      description: 'Discover the tools exposed by one exact online MCP-capable device. Call execution_discover first and use its device ID. Copy catalogVersion and schemaHash unchanged into execution_mcp_tool_call.',
++      schema: z.object({ deviceId: identifier }).strict(),
++      execute: async ({ deviceId }, signal) => await requireMcpHub().listWorkerMcpTools(
++        { taskId: options.taskId, sessionId: options.sessionId }, deviceId, signal),
++    }),
++    tool({
++      name: 'execution_mcp_tool_call',
++      description: 'Call one discovered MCP tool on its exact device. Use the serverId, name, catalogVersion, schemaHash and inputSchema from execution_mcp_tools_list. Cloud-side per-tool grant and approval checks apply.',
++      schema: z.object({
++        deviceId: identifier, serverId: identifier, toolName: identifier,
++        catalogVersion: z.string().regex(/^sha256-[a-f0-9]{64}$/),
++        schemaHash: z.string().regex(/^sha256-[a-f0-9]{64}$/),
++        arguments: z.record(z.string(), z.json()),
++        timeoutMs: z.number().int().min(1).max(600000).default(60000),
++      }).strict(),
++      execute: async (args, signal) => await requireMcpHub().invokeWorkerMcpTool(
++        { taskId: options.taskId, sessionId: options.sessionId }, args, signal),
 +    }),
 +  ]
 +}

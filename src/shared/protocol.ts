@@ -12,6 +12,11 @@ import type { EnvironmentSummary, OperationLimits } from './capabilities.ts'
 /** 协议版本；两端不一致时应拒绝握手而不是尽力兼容。 */
 export const PROTOCOL_VERSION = 5
 
+/** Optional features negotiated independently from the base protocol version. */
+export const ProtocolFeatures = {
+  McpToolsV1: 'mcp-tools-v1',
+} as const
+
 /** Stable JSON-RPC codes for policy failures that must be returned as Shell results. */
 export const RpcErrorCodes = {
   WorkspaceDenied: -32020,
@@ -31,6 +36,9 @@ export const Methods = {
   EnvironmentInvoke: 'environmentInvoke',
   CapabilityManifest: 'capabilityManifest',
   EnvironmentCancel: 'environmentCancel',
+  McpToolsList: 'mcpToolsList',
+  McpToolCall: 'mcpToolCall',
+  McpToolCancel: 'mcpToolCancel',
 } as const
 
 export type MethodName = (typeof Methods)[keyof typeof Methods]
@@ -112,12 +120,53 @@ export interface ReadyParams {
   deviceId?: string
   /** Shell is the legacy default; other roles never expose shell methods. */
   hostRole?: 'shell' | 'typed' | 'mobile'
+  /** Optional negotiated protocol features. Unknown feature names are ignored by older peers. */
+  features?: readonly string[]
   platform: string
   pid: number
   workRoot?: string
   sandbox?: SandboxReport
   /** Versioned, size-bounded capability facts for routing. */
   environment: EnvironmentSummary
+}
+
+/** MCP tools/list request on the authenticated device connection. */
+export interface McpToolsListParams {
+  readonly refresh?: boolean
+}
+
+/** A safe projected MCP tool descriptor exposed through the device gateway. */
+export interface McpToolDescriptor {
+  readonly name: string
+  readonly description?: string
+  readonly inputSchema: Readonly<Record<string, JsonValue>>
+  readonly serverId: string
+  readonly originalName: string
+  readonly schemaHash: string
+}
+
+/** MCP tools/list result tied to the exact live catalog version. */
+export interface McpToolsListResult {
+  readonly catalogVersion: string
+  readonly tools: readonly McpToolDescriptor[]
+}
+
+/** MCP tools/call request. Authorization is device-bound by the peer and grant context. */
+export interface McpToolCallParams {
+  readonly invocationId: string
+  readonly catalogVersion: string
+  readonly serverId: string
+  readonly toolName: string
+  readonly schemaHash: string
+  readonly arguments: Readonly<Record<string, JsonValue>>
+  readonly authorization: ExecutionAuthorizationContext
+  readonly timeoutMs: number
+}
+
+/** Cancel a single MCP tools/call request on its original device. */
+export interface McpToolCancelParams {
+  readonly invocationId: string
+  readonly authorization: ExecutionAuthorizationContext
 }
 
 /** Structured operation request; raw shell/MCP method strings are not accepted. */

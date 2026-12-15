@@ -4,8 +4,10 @@ import { createHash } from 'node:crypto'
 import { createInterface, type Interface } from 'node:readline'
 import { promisify } from 'node:util'
 import type { JsonValue } from '../shared/protocol.ts'
+import { publicJsonSchema } from '../shared/json-schema.ts'
 
 const execFileAsync = promisify(execFile)
+const MAX_MCP_MESSAGE_BYTES = 8 * 1024 * 1024
 
 interface PendingRequest {
   readonly resolve: (value: unknown) => void
@@ -32,6 +34,8 @@ export interface InspectedMcpTool {
   readonly name: string
   readonly description?: string
   readonly inputSchemaHash?: string
+  readonly inputSchema?: Readonly<Record<string, unknown>>
+  readonly outputSchema?: Readonly<Record<string, unknown>>
 }
 
 /** Own one stdio MCP process and expose only configured tool names. */
@@ -42,6 +46,7 @@ export class McpStdioClient {
   private readonly pending = new Map<number, PendingRequest>()
   private availableTools = new Set<string>()
   private availableToolSchemas = new Map<string, JsonValue>()
+  private availableToolOutputSchemas = new Map<string, JsonValue>()
   private availableToolDescriptions = new Map<string, string>()
   private starting: Promise<void> | undefined
 
@@ -49,19 +54,26 @@ export class McpStdioClient {
   constructor(private readonly config: McpStdioConfig, private readonly requestTimeoutMs = 15_000) {}
 
   /** Start and initialize the local MCP server; return its current declared tool names. */
-  async tools(): Promise<ReadonlySet<string>> {
+  async tools(signal?: AbortSignal): Promise<ReadonlySet<string>> {
     await this.ensureStarted()
-    const result = await this.request('tools/list', {})
-    if (!isRecord(result) || !Array.isArray(result.tools)) throw new Error('MCP server returned an invalid tools/list result')
-    const names = result.tools.flatMap(item => isRecord(item) && typeof item.name === 'string' ? [item.name] : [])
+    const result = await this.request('tools/list', {}, signal)
+    if (!isRecord(result) || !Array.isArray(result.tools) || result.tools.length > 256) throw new Error('MCP server returned an invalid tools/list result')
+    const names = result.tools.flatMap(item => isRecord(item) && typeof item.name === 'string' && item.name.length > 0 && item.name.length <= 256
+      ? [item.name] : [])
     this.availableTools = new Set(names)
     this.availableToolDescriptions = new Map(result.tools.flatMap(item => {
       if (!isRecord(item) || typeof item.name !== 'string' || typeof item.description !== 'string') return []
       return [[item.name, item.description.slice(0, 2_000)] as const]
     }))
     this.availableToolSchemas = new Map(result.tools.flatMap(item => {
-      if (!isRecord(item) || typeof item.name !== 'string' || !isJsonValue(item.inputSchema)) return []
+      if (!isRecord(item) || typeof item.name !== 'string' || !this.availableTools.has(item.name)
+        || !isJsonValue(item.inputSchema) || Buffer.byteLength(JSON.stringify(item.inputSchema), 'utf8') > 16_384) return []
       return [[item.name, item.inputSchema] as const]
+    }))
+    this.availableToolOutputSchemas = new Map(result.tools.flatMap(item => {
+      if (!isRecord(item) || typeof item.name !== 'string' || !this.availableTools.has(item.name)
+        || !isJsonValue(item.outputSchema) || Buffer.byteLength(JSON.stringify(item.outputSchema), 'utf8') > 16_384) return []
+      return [[item.name, item.outputSchema] as const]
     }))
     return new Set(this.availableTools)
   }
@@ -79,16 +91,29 @@ export class McpStdioClient {
     return `sha256-${createHash('sha256').update(canonicalJson(schema)).digest('hex')}`
   }
 
+  /** Return a clone of one advertised tool's input schema for local validation. */
+  async toolInputSchema(toolName: string): Promise<JsonValue | undefined> {
+    await this.ensureStarted()
+    if (!this.availableTools.has(toolName)) await this.tools()
+    const schema = this.availableToolSchemas.get(toolName)
+    return schema === undefined ? undefined : structuredClone(schema)
+  }
+
   /** Return a bounded, secret-free summary for a local operator review screen. */
-  async inspectTools(): Promise<readonly InspectedMcpTool[]> {
-    await this.tools()
+  async inspectTools(signal?: AbortSignal): Promise<readonly InspectedMcpTool[]> {
+    await this.tools(signal)
     return [...this.availableTools].sort().map(name => {
       const schema = this.availableToolSchemas.get(name)
+      const outputSchema = this.availableToolOutputSchemas.get(name)
       const description = this.availableToolDescriptions.get(name)
+      const safeInputSchema = schema === undefined ? undefined : publicJsonSchema(schema)
+      const safeOutputSchema = outputSchema === undefined ? undefined : publicJsonSchema(outputSchema)
       return {
         name,
         ...(description === undefined ? {} : { description }),
         ...(schema === undefined ? {} : { inputSchemaHash: `sha256-${createHash('sha256').update(canonicalJson(schema)).digest('hex')}` }),
+        ...(safeInputSchema === undefined ? {} : { inputSchema: safeInputSchema }),
+        ...(safeOutputSchema === undefined ? {} : { outputSchema: safeOutputSchema }),
       }
     })
   }
@@ -116,6 +141,7 @@ export class McpStdioClient {
     this.lines = undefined
     this.availableTools.clear()
     this.availableToolSchemas.clear()
+    this.availableToolOutputSchemas.clear()
     this.availableToolDescriptions.clear()
     if (child === undefined) return
     for (const [id, request] of this.pending) {
@@ -153,6 +179,7 @@ export class McpStdioClient {
     const lines = createInterface({ input: child.stdout })
     this.lines = lines
     lines.on('line', line => this.onLine(line))
+    child.stderr.on('data', () => { /* Drain provider diagnostics without persisting potentially sensitive output. */ })
     child.on('exit', () => {
       if (this.child !== child) return
       this.child = undefined
@@ -160,6 +187,7 @@ export class McpStdioClient {
       this.lines = undefined
       this.availableTools.clear()
       this.availableToolSchemas.clear()
+      this.availableToolOutputSchemas.clear()
       this.availableToolDescriptions.clear()
       for (const [id, request] of this.pending) {
         clearTimeout(request.timer)
@@ -202,7 +230,10 @@ export class McpStdioClient {
       }
       this.pending.set(id, { resolve, reject, timer, cleanup: () => signal?.removeEventListener('abort', abort) })
       signal?.addEventListener('abort', abort, { once: true })
-      if (signal?.aborted) abort()
+      if (signal?.aborted) {
+        abort()
+        return
+      }
       try { child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`) }
       catch (error) { abort(); reject(error instanceof Error ? error : new Error(String(error))) }
     })
@@ -214,6 +245,10 @@ export class McpStdioClient {
   }
 
   private onLine(line: string): void {
+    if (Buffer.byteLength(line, 'utf8') > MAX_MCP_MESSAGE_BYTES) {
+      void this.close()
+      return
+    }
     let value: unknown
     try { value = JSON.parse(line) } catch { return }
     if (!isRecord(value) || typeof value.id !== 'number') return

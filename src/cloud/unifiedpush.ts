@@ -34,8 +34,6 @@ interface RegistrationFile {
   readonly registrations: Readonly<Record<string, EncryptedRegistration>>
 }
 
-const require = createRequire(import.meta.url)
-const webPush = require('web-push') as WebPushLibrary
 const REGISTRATION_FILE = 'unifiedpush-registrations.json'
 
 /** Settings for the single deployment-owned UnifiedPush server and VAPID identity. */
@@ -57,6 +55,7 @@ export class UnifiedPushAdapter {
   private readonly encryptionKey: Buffer
   private readonly serverOrigin: string
   private readonly allowedPrivateAddresses: ReadonlySet<string>
+  private webPushPromise: Promise<WebPushLibrary> | undefined
 
   /** Load registrations and configure the deployment's VAPID sender. */
   constructor(private readonly options: UnifiedPushOptions) {
@@ -76,7 +75,6 @@ export class UnifiedPushAdapter {
     this.filePath = `${options.directory}/${REGISTRATION_FILE}`
     this.serverOrigin = server.origin
     this.allowedPrivateAddresses = new Set(options.allowedPrivateAddresses ?? [])
-    webPush.setVapidDetails(options.subject, options.vapidPublicKey, options.vapidPrivateKey)
     this.load()
   }
 
@@ -139,6 +137,7 @@ export class UnifiedPushAdapter {
     const encrypted = this.registrations.get(deviceId)
     if (encrypted === undefined) return
     try {
+      const webPush = await this.loadWebPush()
       const registration = this.decrypt(encrypted)
       await this.assertAllowedEndpoint(registration.endpoint)
       const response = await webPush.sendNotification({
@@ -155,6 +154,19 @@ export class UnifiedPushAdapter {
       const reason = error instanceof Error ? error.message : 'Web Push send failed'
       this.options.onFailure?.(deviceId, deliveryId, reason.slice(0, 256))
     }
+  }
+
+  /** Load the optional Web Push dependency only when a reminder is actually sent. */
+  private loadWebPush(): Promise<WebPushLibrary> {
+    if (this.webPushPromise === undefined) {
+      const require = createRequire(import.meta.url)
+      this.webPushPromise = Promise.resolve().then(() => {
+        const webPush = require('web-push') as WebPushLibrary
+        webPush.setVapidDetails(this.options.subject, this.options.vapidPublicKey, this.options.vapidPrivateKey)
+        return webPush
+      })
+    }
+    return this.webPushPromise
   }
 
   private async assertAllowedEndpoint(endpoint: string): Promise<void> {

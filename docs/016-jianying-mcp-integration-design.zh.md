@@ -8,6 +8,10 @@ CapCut 已公开面向 ChatGPT/Codex 的官方连接工作流，覆盖素材整�
 
 本项目的接入建议是：在 Windows 用户会话中运行用户选择的本地剪映 MCP server，由现有 Windows Agent 的 stdio MCP bridge 启动它；通过本地固定配置，把少量工具映射成稳定的 `media.edit.jianying` capability operations。Hub 和 Router 只调用这些稳定 operation，不调用任意 MCP method。第一版以生成可编辑草稿并交付预览为主；最终导出或覆盖已有项目应单独授权。
 
+### 当前实现状态（2026-12-15）
+
+当前设备已切换到 `jianying-edit-mcp` 0.3.0，使用 `jy_build` 生成剪映预览草稿。Windows Agent 只公布素材列表和预览草稿 operation，并固定校验 MCP tool schema。旧版 `jianying-draft-mcp` 及其桌面安装入口已退役；下方关于它的内容作为历史候选评估记录保留，不再描述当前部署。
+
 这项设计是对 [`012-windows-daemon-adaptation-design.zh.md`](./012-windows-daemon-adaptation-design.zh.md) 中 MCP adapter 章节的具体化。它不要求修改 Superagent 或 DeepSeek Harness。
 
 ## 1. 官方与社区能力现状
@@ -32,7 +36,7 @@ CapCut 的安装提示链接到官方 CDN 上的 CapCut Codex 插件安装说明
 | 路线 | 代表项目 | 能力与限制 | 接入判断 |
 | --- | --- | --- | --- |
 | 本机读取素材并生成/修改剪映草稿 | [jianying-ai-mcp](https://github.com/Xanthus-Sanslab/jianying-ai-mcp) | README 列出能力查询、视频观察、草稿生成、参考草稿复用和批量换料；`build_draft` 默认 `dry_run=true`，并声明正式发布不覆盖同名草稿。文档给出剪映专业版及依赖版本基线。 | 功能覆盖广，适合评估为首个候选；仍是社区项目，须审查代码、许可证、草稿加密处理和剪映版本兼容性。 |
-| 将显式剪辑计划编译为可编辑草稿 | [jianying-draft-mcp](https://github.com/Angelo236/jianying-draft-mcp) | v0.1.1 使用 Apache-2.0，提供 stdio MCP 和第三方依赖说明；素材路径限定在配置根目录下，安装新草稿时拒绝覆盖已存在目录。明确不支持 GUI 控制或导出。 | 选为首期 adapter 目标，限制在草稿生成与本地剪映预览；Windows/剪映兼容仍须目标机验证。 |
+| 将显式剪辑计划编译为可编辑草稿 | [jianying-draft-mcp](https://github.com/Angelo236/jianying-draft-mcp) | v0.1.1 使用 Apache-2.0，提供 stdio MCP 和第三方依赖说明；素材路径限定在配置根目录下，安装新草稿时拒绝覆盖已存在目录。明确不支持 GUI 控制或导出。 | 历史首期候选，现已退役。 |
 | 广义剪映/CapCut 草稿操作与桌面自动化 | [jianying-local-mcp](https://github.com/Capricornus-joe/jianying-local-mcp) | README 描述镜头编排、字幕、关键帧等本地草稿能力；兼容说明指出 GUI 修改与其管理计划之间存在状态同步限制。 | 功能可作为候选调研，但要验证当前 Windows 支持、剪映版本、草稿同步和恢复语义。 |
 
 这些项目不是剪映官方发布的 MCP。部分通过逆向草稿格式或本机组件生成工程文件；MCP server 能生成草稿不表示它能可靠控制 GUI、完成渲染或访问剪映云端资产。不能仅凭工具名或 README 将“编辑”“导出”宣称为已验证能力。
@@ -67,7 +71,8 @@ Superagent Router
   ▼ WSS / 现有 Hub 协议
 Windows Agent（当前登录用户会话）
   ├─ CapabilityRegistry：只公布本地配置的稳定 operation
-  ├─ Jianying adapter：校验输入、路径、权限和 MCP 工具版本
+  ├─ MCP gateway：按本地 allowlist 映射 tool，校验 schema、参数与结果
+  ├─ Jianying operation contract：定义剪辑计划、素材范围和草稿隔离规则
   └─ MCP stdio client：连接本机选定的剪映 MCP server
          │ MCP JSON-RPC over stdio
          ▼
@@ -80,11 +85,11 @@ Windows Agent（当前登录用户会话）
 1. Windows Agent 在登录会话启动后连接 Hub；本地 MCP provider 完成健康检查并刷新能力快照。
 2. Router 发现 `media.edit.jianying`，核对设备在线状态、任务授权和 operation 清单。MCP 原始工具清单不参与云端路由。
 3. Router 发送具名 operation，参数只含 task/artifact 引用和剪辑要求，不含 Windows 绝对路径或 MCP method。
-4. Windows Agent 校验调用仍绑定当前 snapshot 和授权 revision，将 artifact 引用解析到本机受控暂存目录，再调用固定 MCP 工具。
+4. Windows Agent 校验调用仍绑定当前 snapshot 和授权 revision，按本机参数映射校验 MCP 参数，并只调用 operation 固定绑定的 MCP 工具。
 5. 草稿先生成到任务专属 staging 区并执行结构校验。预览和草稿状态作为 artifact 或结构化结果返回。
 6. 用户确认后，才执行需要确认的发布草稿、渲染/导出或覆盖动作。完成的文件经 Hub artifact 服务发送到目标手机；推送只负责提醒，仍需手机前台领取。
 
-当前 [`src/daemon/mcp-stdio.ts`](../src/daemon/mcp-stdio.ts) 已提供本机 stdio MCP 启动、`initialize`、`tools/list`、`tools/call`、超时和进程终止；[`src/daemon/windows-agent.ts`](../src/daemon/windows-agent.ts) 已有本地 provider 配置和 `mcpTool` 到稳定 operation 的映射。接入剪映仍需选定并审查目标 server、落实每个 operation 的参数适配与本机素材/artifact 路径管理，并在目标机验证真实工具名及副作用。当前骨架不等于剪映能力已经可用。
+当前代码提供本机 stdio MCP 生命周期、工具探测和配置驱动网关。网关将审核过的 MCP tool 映射为稳定 operation，支持输入/输出 schema、JSON Pointer/常量/受限路径参数绑定和输出投影；本机工具清单、映射细节和 schema 指纹不进入 Hub manifest。网关实现只验证本地路径传参范围，不构成 MCP 子进程的 OS 级沙箱。接入剪映仍需审核目标 server、落实具体 operation 的素材/artifact 路径管理，并在目标机验证真实工具名和副作用。通用映射本身不代表剪映能力已通过验收。
 
 ## 4. Capability 与 operation 设计
 
@@ -106,11 +111,11 @@ operation 名称、输入 schema、输出 schema、`sideEffects`、approval 和 
 
 1. 管理员在本机配置 server 的绝对可执行文件、固定参数、工作目录、最小环境变量和 MCP 工具映射；这些值不能来自云端调用。
 2. provider 首次启动时调用 `initialize` 和 `tools/list`，检查只读描述和工具名称；按本地配置检查依赖工具存在。`tools/list` 结果不得直接公布给云端。
-3. 每个 operation 有本地输入校验器/映射函数，拒绝额外字段；不能把云端 JSON 原样透传给 MCP。tool 名称、输入 schema 摘要和 server 版本一起生成本地兼容指纹。
+3. 每个 operation 固定 MCP tool、输入/输出 schema、参数绑定、输出投影、副作用、授权级别和 limits。先校验云端 operation 输入，再校验映射后的参数与 MCP tool 当前输入 schema。若无需映射，只有在 operation 输入与 tool 输入 schema 一致且均已校验时才允许直传。
 4. 工具消失、server 版本不兼容、schema 摘要变化或剪映版本变化时，将 provider 标成 `unavailable` 并拒绝新调用；用户检查配置并重新确认映射后再发布新 snapshot。
 5. 未登记工具保持不可调用。扩展工具需要本地明确登记 operation、输入 schema、side effect、approval、limits 和 artifact 行为，然后才能出现在 manifest。
 
-现有 `McpStdioClient.callTool()` 当前负责从配置的工具名发起调用，但不会替业务 operation 做细粒度字段映射或完整 schema 校验。因此剪映 adapter 必须在其上层实现这些校验，不应仅将工具名写入配置后就开放调用。
+`McpStdioClient.callTool()` 只负责 MCP 协议传输。业务 operation 的 schema、映射和输出过滤由通用 gateway 执行。对于草稿写入、导出或其他副作用，映射与 schema 校验还不能证明源工程隔离，剪映 operation 必须单独实现并实机验收这些产品级约束。
 
 ## 6. 权限、隐私与故障处理
 
@@ -123,7 +128,7 @@ operation 名称、输入 schema、输出 schema、`sideEffects`、approval 和 
 
 ## 7. 候选 MCP 选择流程
 
-先在目标 Windows 设备上盘点剪映产品/版本、草稿目录、MCP server 运行环境和目标素材路径。当前实现固定以 `jianying-draft-mcp` v0.1.1（commit `bbdc5b2bf8bc7d9ac2ec3184770fcfd8c6976731`）为首期 provider，不在 Router 中开放通用 MCP 发现。目标机兼容性和本机工具 schema 尚待实际检查；没有这两项证据时保持 capability 不可用。不要根据 README 的功能列表判断 GUI 预览或真实剪映版本兼容已经通过。
+当前 Windows provider 固定使用 `jianying-edit-mcp` 0.3.0，不在 Router 中开放通用 MCP 发现。配置包含素材根目录、独立工作目录、剪映草稿目录和 `jy_build` 输入 schema 指纹。剪映版本兼容、草稿实际可打开等仍须按目标机验收记录确认；不要根据 MCP README 宣称 GUI 预览或真实剪映版本兼容已通过。
 
 候选验收至少记录：
 

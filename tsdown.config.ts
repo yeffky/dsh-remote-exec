@@ -8,7 +8,7 @@ export default defineConfig({
     hub: 'src/cloud/hub.ts',
     daemon: 'src/daemon/daemon.ts',
     'windows-agent': 'src/daemon/windows-agent.ts',
-    'inspect-jianying-mcp': 'src/daemon/inspect-jianying-mcp.ts',
+    'inspect-jianying-edit-mcp': 'src/daemon/inspect-jianying-edit-mcp.ts',
     protocol: 'src/shared/protocol.ts',
     capabilities: 'src/shared/capabilities.ts',
     providers: 'src/providers.ts',

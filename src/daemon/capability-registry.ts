@@ -13,6 +13,7 @@ import {
   type EnvironmentSummary,
   type OperationDescriptor,
 } from '../shared/capabilities.ts'
+import { assertJsonSchema } from '../shared/json-schema.ts'
 import type { EnvironmentInvokeParams, JsonValue } from '../shared/protocol.ts'
 
 /** Read-only health result returned by a provider adapter. */
@@ -174,6 +175,7 @@ export class CapabilityRegistry {
       .find(item => item.id === params.capability)?.handlers?.[params.operation]
     if (handler === undefined) throw new Error('environment operation has no registered local handler')
     if (params.input === null || typeof params.input !== 'object' || Array.isArray(params.input)) throw new TypeError('operation input must be a JSON object')
+    if (operation.inputSchema !== undefined) assertJsonSchema(operation.inputSchema, params.input, 'operation input')
     if (Buffer.byteLength(JSON.stringify(params.input), 'utf8') > Math.min(operation.limits.maxInputBytes, params.limits.maxInputBytes)) {
       throw new RangeError('environment operation input exceeds its byte limit')
     }
@@ -208,6 +210,7 @@ export class CapabilityRegistry {
         new Promise<never>((_resolve, reject) => controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true })),
       ])
       if (output === null || typeof output !== 'object' || Array.isArray(output)) throw new TypeError('operation output must be a JSON object')
+      if (operation.outputSchema !== undefined) assertJsonSchema(operation.outputSchema, output, 'operation output')
       if (Buffer.byteLength(JSON.stringify(output), 'utf8') > Math.min(operation.limits.maxOutputBytes, params.limits.maxOutputBytes)) {
         throw new RangeError('environment operation output exceeds its byte limit')
       }

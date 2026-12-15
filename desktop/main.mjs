@@ -1,19 +1,15 @@
-import { execFile, spawn } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { createConnection } from 'node:net'
 import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync, unlinkSync, realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { promisify } from 'node:util'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, safeStorage, shell, Tray } from 'electron'
-
-const execFileAsync = promisify(execFile)
 
 if (process.platform !== 'win32') throw new Error('DSH Local Agent desktop is supported on Windows only')
 
 const APP_ID = 'com.dsh.remoteexec.windowsagent'
-const JIANYING_MCP_COMMIT = 'bbdc5b2bf8bc7d9ac2ec3184770fcfd8c6976731'
-const JIANYING_MCP_REPOSITORY = 'https://github.com/Angelo236/jianying-draft-mcp'
+const LEGACY_JIANYING_ADAPTER = 'jianying-draft-mcp'
 // Keep the development and packaged app on the same per-user settings directory.
 const USER_DATA_DIRECTORY = 'dsh-windows-agent-desktop'
 app.setName(USER_DATA_DIRECTORY)
@@ -32,10 +28,6 @@ const DEFAULT_PROFILE = Object.freeze({
   startAtLogin: false,
   minimizeToTray: true,
 })
-
-const jianyingMcpDirectory = path.join(userDataDirectory, 'mcp', 'jianying-draft-mcp')
-const jianyingMcpPython = path.join(jianyingMcpDirectory, 'venv', 'Scripts', 'python.exe')
-const jianyingMcpExecutable = path.join(jianyingMcpDirectory, 'venv', 'Scripts', 'jianying-draft-mcp.exe')
 
 const login = app.requestSingleInstanceLock()
 if (!login) app.quit()
@@ -93,8 +85,8 @@ function getPublicState() {
   const stored = readSettings()
   const profile = activeProfile ?? stored.profile
   const loginState = app.getLoginItemSettings()
-  const jianyingProvider = profile.providers.find(provider => provider.adapter === 'jianying-draft-mcp')
-  const jianyingEnvironment = jianyingProvider === undefined ? undefined : stored.providerEnv[jianyingProvider.id]
+  const jianyingProvider = profile.providers.find(provider => provider.adapter === 'jianying-edit-mcp')
+  const jianyingEnv = jianyingProvider === undefined ? {} : stored.providerEnv[jianyingProvider.id] ?? {}
   return {
     configured: Boolean((profile.endpoint || profile.ssh.agent.enabled) && profile.deviceId),
     hasToken: typeof stored.token === 'string' && stored.token.length >= 32,
@@ -109,13 +101,16 @@ function getPublicState() {
     startup: { enabled: loginState.openAtLogin, supported: loginState.wasOpenedAtLogin !== undefined },
     legacyConfigAvailable: existsSync(legacyConfigPath),
     secureStorageAvailable: safeStorage.isEncryptionAvailable(),
-    jianyingMcpInstalled: existsSync(jianyingMcpExecutable),
-    // 只把剪映编辑表单需要的三个目录回传给界面，不暴露其他 MCP 环境变量。
-    jianyingSettings: jianyingProvider === undefined ? undefined : {
-      assetRoot: jianyingProvider.jianyingDraft?.assetRoot ?? '',
-      workspace: jianyingEnvironment?.JIANYING_WORKSPACE ?? '',
-      draftRoot: jianyingEnvironment?.JIANYING_DRAFT_ROOT ?? '',
-      network: jianyingProvider.review?.network ?? 'unknown',
+    jianyingSettings: {
+      configured: jianyingProvider !== undefined,
+      exposedTools: jianyingProvider?.exposedTools ?? [],
+      command: jianyingProvider?.mcp.command ?? path.join(userDataDirectory, 'mcp', 'jianying-edit-mcp', 'venv', 'Scripts', 'python.exe'),
+      cwd: jianyingProvider?.mcp.cwd ?? path.join(userDataDirectory, 'mcp', 'jianying-edit-mcp'),
+      assetRoot: jianyingProvider?.jianyingEdit?.assetRoot ?? path.join(process.env.USERPROFILE ?? app.getPath('home'), 'Videos', 'dsh-jianying-assets'),
+      workspaceRoot: jianyingProvider?.jianyingEdit?.workspaceRoot ?? path.join(userDataDirectory, 'mcp', 'jianying-workspace'),
+      draftRoot: jianyingProvider?.jianyingEdit?.draftRoot ?? '',
+      jyDraftc: jianyingEnv.JYC_JY_DRAFTC ?? '',
+      jianyingDir: jianyingEnv.JYC_JIANYING_DIR ?? '',
     },
   }
 }
@@ -130,10 +125,23 @@ function readSettings() {
   try {
     const value = JSON.parse(safeStorage.decryptString(readFileSync(settingsPath)))
     if (!isRecord(value) || !isRecord(value.profile) || !isRecord(value.providerEnv ?? {})) throw new TypeError('设置数据格式无效')
+    const validatedProfile = validateProfile(value.profile)
+    const legacyProviderIds = validatedProfile.providers
+      .filter(provider => provider.adapter === LEGACY_JIANYING_ADAPTER)
+      .map(provider => provider.id)
+    const profile = legacyProviderIds.length === 0 ? validatedProfile : {
+      ...validatedProfile,
+      providers: validatedProfile.providers.filter(provider => provider.adapter !== LEGACY_JIANYING_ADAPTER),
+    }
+    const providerEnv = { ...value.providerEnv }
+    for (const id of legacyProviderIds) delete providerEnv[id]
+    if (legacyProviderIds.length > 0) {
+      persistSettings(profile, typeof value.token === 'string' ? value.token : undefined, providerEnv)
+    }
     return {
-      profile: validateProfile(value.profile),
+      profile,
       token: typeof value.token === 'string' ? value.token : undefined,
-      providerEnv: value.providerEnv ?? {},
+      providerEnv,
     }
   } catch {
     throw new Error('无法读取加密的 Agent 设置；原始数据已保留')
@@ -177,6 +185,11 @@ function validateProfile(value) {
   if (!Array.isArray(value.providers) || value.providers.length > 64) throw new TypeError('Provider 列表无效')
   for (const provider of value.providers) {
     if (!isRecord(provider) || typeof provider.id !== 'string') throw new TypeError('Provider 配置无效')
+    if (provider.exposedTools !== undefined && (!Array.isArray(provider.exposedTools) || provider.exposedTools.length > 256
+      || !provider.exposedTools.every(tool => typeof tool === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(tool))
+      || new Set(provider.exposedTools).size !== provider.exposedTools.length)) {
+      throw new TypeError(`Provider ${provider.id} 的 MCP 工具允许清单无效`)
+    }
     if (provider.enabled !== false && provider.review?.approved !== true) {
       throw new TypeError(`Provider ${provider.id} 尚未完成本机审核，不能启用`)
     }
@@ -275,23 +288,25 @@ function providerFingerprint(provider, env) {
   return createHash('sha256').update(JSON.stringify({
     id: provider.id,
     adapter: provider.adapter ?? null,
-    jianyingDraft: provider.jianyingDraft ?? null,
-    review: provider.adapter === 'jianying-draft-mcp' ? {
-      source: provider.review?.source ?? '',
-      license: provider.review?.license ?? '',
-      network: provider.review?.network ?? '',
-      sideEffects: provider.review?.sideEffects ?? '',
-    } : undefined,
+    jianyingEdit: provider.jianyingEdit ?? null,
+    review: provider.review === undefined ? null : {
+      source: provider.review.source ?? '',
+      license: provider.review.license ?? '',
+      network: provider.review.network ?? '',
+      sideEffects: provider.review.sideEffects ?? '',
+    },
     mcp: { ...provider.mcp, env },
+    sandbox: provider.sandbox ?? null,
     requiresInteractiveDesktop: provider.requiresInteractiveDesktop,
     capabilities: operations,
+    exposedTools: provider.exposedTools ?? [],
   })).digest('hex')
 }
 
 async function confirmProviderReview(provider, env) {
-  const toolNames = provider.adapter === 'jianying-draft-mcp'
-    ? ['media.edit.jianying/draft.create-preview', 'get_capabilities', 'validate_draft_plan', 'create_draft', 'install_draft']
-    : provider.capabilities.flatMap(capability => capability.operations.map(operation => operation.mcpTool))
+  const toolNames = provider.adapter === 'jianying-edit-mcp'
+    ? ['media.edit.jianying/assets.list', 'media.edit.jianying/draft.create-preview', 'jy_build']
+    : [...new Set([...provider.capabilities.flatMap(capability => capability.operations.map(operation => operation.mcpTool)), ...(provider.exposedTools ?? [])])]
   const response = await dialog.showMessageBox(mainWindow, {
     type: 'warning',
     title: '审核本机 MCP Provider',
@@ -304,6 +319,8 @@ async function confirmProviderReview(provider, env) {
       `网络：${provider.review.network}`,
       `副作用：${provider.review.sideEffects}`,
       `本机环境变量：${Object.keys(env).join(', ') || '无'}`,
+      `素材根目录：${provider.sandbox?.assetRoot ?? '未配置'}`,
+      `工作区根目录：${provider.sandbox?.workspaceRoot ?? '未配置'}`,
       '',
       '此程序将在本机用户权限下运行。只有你确认审核了来源、工具 schema 和副作用后才继续。',
     ].join('\n'),
@@ -367,6 +384,86 @@ async function saveProfile(input) {
   activeProfile = persistedProfile
   publishStatus()
   return { saved: true, state: getPublicState() }
+}
+
+function canonicalDirectory(value, label) {
+  if (typeof value !== 'string' || value.length > 2_048 || !path.isAbsolute(value)) {
+    throw new TypeError(`${label}必须是本机绝对路径`)
+  }
+  const canonical = realpathSync(value)
+  if (!statSync(canonical).isDirectory()) throw new TypeError(`${label}必须是已存在的文件夹`)
+  return canonical
+}
+
+function canonicalFile(value, label) {
+  if (typeof value !== 'string' || value.length > 2_048 || !path.isAbsolute(value)) {
+    throw new TypeError(`${label}必须是本机绝对路径`)
+  }
+  const canonical = realpathSync(value)
+  if (!statSync(canonical).isFile()) throw new TypeError(`${label}必须是已存在的文件`)
+  return canonical
+}
+
+function pathsOverlap(left, right) {
+  const first = path.relative(left, right)
+  const second = path.relative(right, left)
+  const contains = value => value === '' || (!path.isAbsolute(value) && value !== '..' && !value.startsWith(`..${path.sep}`))
+  return contains(first) || contains(second)
+}
+
+async function saveJianyingProvider(input) {
+  if (!isRecord(input)) throw new TypeError('剪映 Provider 配置请求无效')
+  const command = canonicalFile(input.command, 'Python 解释器')
+  const cwd = canonicalDirectory(input.cwd, 'MCP 工作目录')
+  const assetRoot = canonicalDirectory(input.assetRoot, '素材目录')
+  const workspaceRoot = canonicalDirectory(input.workspaceRoot, 'MCP 工作目录')
+  const draftRoot = canonicalDirectory(input.draftRoot, '剪映草稿目录')
+  const jyDraftc = canonicalFile(input.jyDraftc, 'jy-draftc 程序')
+  const jianyingDir = canonicalDirectory(input.jianyingDir, '剪映引擎目录')
+  if (!existsSync(path.join(jianyingDir, 'videoeditor.dll'))) throw new TypeError('剪映引擎目录中找不到 videoeditor.dll')
+  const roots = [assetRoot, workspaceRoot, draftRoot]
+  for (let left = 0; left < roots.length; left += 1) {
+    for (let right = left + 1; right < roots.length; right += 1) {
+      if (pathsOverlap(roots[left], roots[right])) throw new TypeError('素材目录、工作目录和草稿目录必须互不重叠')
+    }
+  }
+  const stored = readSettings()
+  const profile = activeProfile ?? stored.profile
+  const id = 'dsh.jianying.local'
+  const current = profile.providers.find(provider => provider.id === id && provider.adapter === 'jianying-edit-mcp')
+  const env = { JYC_JY_DRAFTC: jyDraftc, JYC_JIANYING_DIR: jianyingDir }
+  const provider = {
+    ...(current ?? {}),
+    id,
+    adapter: 'jianying-edit-mcp',
+    mcp: {
+      command,
+      args: ['-m', 'jianying_edit_mcp.mcp_server'],
+      cwd,
+      env,
+    },
+    requiresInteractiveDesktop: true,
+    capabilities: [],
+    exposedTools: Array.isArray(input.exposedTools) ? input.exposedTools : current?.exposedTools ?? [],
+    enabled: current?.enabled !== false,
+    jianyingEdit: {
+      assetRoot,
+      workspaceRoot,
+      draftRoot,
+      toolSchemaHashes: { build: 'sha256-e8970b0bf264bbda6f6dd07bfe65d556f605134b4c44e981bd8428b874dba1a1' },
+    },
+    review: {
+      ...(current?.review ?? {}),
+      approved: true,
+      source: 'https://github.com/G-GGbond/jianying-edit-mcp@7b85c058be4c697bafba7387df90a3c77e060eac',
+      license: 'MIT',
+      network: 'documented',
+      sideEffects: '固定 operation 只读取获准素材并生成新的剪映加密预览草稿；不调用 MCP 导出、删除或覆盖工具。',
+    },
+  }
+  const providers = profile.providers.filter(item => item.adapter !== LEGACY_JIANYING_ADAPTER && item.id !== id)
+  providers.push(provider)
+  return saveProfile({ profile: { ...profile, providers } })
 }
 
 function syncLoginStartup(enabled) {
@@ -638,168 +735,50 @@ async function inspectProvider(provider) {
   if (!Array.isArray(tools) || tools.length > 256) throw new Error('MCP 返回的工具清单超过本机界面限制')
   return tools.flatMap(tool => {
     if (!isRecord(tool) || typeof tool.name !== 'string' || tool.name.length > 256) return []
+    const inputSchema = isRecord(tool.inputSchema) && Buffer.byteLength(JSON.stringify(tool.inputSchema), 'utf8') <= 16_384
+      ? tool.inputSchema : undefined
+    const outputSchema = isRecord(tool.outputSchema) && Buffer.byteLength(JSON.stringify(tool.outputSchema), 'utf8') <= 16_384
+      ? tool.outputSchema : undefined
     return [{
       name: tool.name,
       ...(typeof tool.description === 'string' ? { description: tool.description.slice(0, 2_000) } : {}),
       ...(typeof tool.inputSchemaHash === 'string' && /^sha256-[a-f0-9]{64}$/.test(tool.inputSchemaHash)
         ? { inputSchemaHash: tool.inputSchemaHash } : {}),
+      ...(inputSchema === undefined ? {} : { inputSchema }),
+      ...(outputSchema === undefined ? {} : { outputSchema }),
     }]
   })
 }
 
-async function chooseJianyingDirectory(field) {
-  if (!['assetRoot', 'workspace', 'draftRoot'].includes(field)) throw new TypeError('剪映目录类型无效')
+async function chooseProviderDirectory(field) {
+  if (!['assetRoot', 'workspaceRoot'].includes(field)) throw new TypeError('Provider 目录类型无效')
   const result = await dialog.showOpenDialog(mainWindow, {
-    title: field === 'assetRoot' ? '选择允许剪映读取的素材目录'
-      : field === 'draftRoot' ? '选择剪映草稿目录' : '选择剪映 MCP 工作目录',
+    title: field === 'assetRoot' ? '选择 MCP 可读取的素材目录' : '选择 MCP 临时文件工作目录',
     properties: ['openDirectory', 'createDirectory'],
   })
   return result.canceled ? undefined : result.filePaths[0]
 }
 
-function validatedDirectory(value, label) {
-  if (typeof value !== 'string' || value.length > 2_048 || !path.isAbsolute(value)) {
-    throw new TypeError(`${label}必须是本机绝对路径`)
-  }
-  const canonical = realpathSync(value)
-  if (!statSync(canonical).isDirectory()) throw new TypeError(`${label}必须是已存在的文件夹`)
-  return canonical
-}
-
-function pathsOverlap(left, right) {
-  const first = path.relative(left, right)
-  const second = path.relative(right, left)
-  const contains = value => value === '' || (!path.isAbsolute(value) && value !== '..' && !value.startsWith(`..${path.sep}`))
-  return contains(first) || contains(second)
-}
-
-async function setupJianyingMcp(input) {
-  if (!isRecord(input) || input.reviewConfirmed !== true
-    || !['none', 'documented'].includes(input.network)) {
-    throw new TypeError('请先确认剪映 MCP 的来源、网络行为和副作用审核项')
-  }
-  const stored = readSettings()
-  const profile = activeProfile ?? stored.profile
-  if (typeof stored.token !== 'string' || stored.token.length < 32
-    || (!profile.endpoint && !profile.ssh.agent.enabled) || !profile.deviceId) {
-    throw new Error('请先在“连接配置”保存有效的 Hub endpoint、device ID 和设备 token，再配置 MCP Provider')
-  }
-  const assetRoot = validatedDirectory(input.assetRoot, '素材目录')
-  const workspace = validatedDirectory(input.workspace, '工作目录')
-  const draftRoot = validatedDirectory(input.draftRoot, '剪映草稿目录')
-  if (pathsOverlap(assetRoot, workspace) || pathsOverlap(assetRoot, draftRoot)) {
-    throw new TypeError('素材目录不能与 MCP 工作目录或剪映草稿目录重叠')
-  }
-
-  const approval = await dialog.showMessageBox(mainWindow, {
-    type: 'warning',
-    title: '安装剪映 MCP Server',
-    message: '将在本机安装并运行社区项目 jianying-draft-mcp v0.1.1。',
-    detail: [
-      `来源：${JIANYING_MCP_REPOSITORY}`,
-      `固定 commit：${JIANYING_MCP_COMMIT}`,
-      '许可证：Apache-2.0',
-      '安装位置：本应用专用的隔离 Python 3.12 虚拟环境',
-      '安装会从 GitHub 和 Python 包源下载依赖，并以当前 Windows 用户权限运行 MCP 程序。',
-      '剪映和素材不会在安装时启动或上传。Agent 启动后只公布固定的草稿预览 operation。',
-    ].join('\n'),
-    buttons: ['安装并检查', '取消'],
-    defaultId: 1,
-    cancelId: 1,
-    noLink: true,
+async function chooseJianyingPath(field) {
+  const fileFields = ['command', 'jyDraftc']
+  const directoryFields = ['cwd', 'assetRoot', 'workspaceRoot', 'draftRoot', 'jianyingDir']
+  if (!fileFields.includes(field) && !directoryFields.includes(field)) throw new TypeError('剪映路径字段无效')
+  const isFile = fileFields.includes(field)
+  const title = ({
+    command: '选择 Python 解释器',
+    cwd: '选择 MCP 工作目录',
+    assetRoot: '选择允许使用的素材目录',
+    workspaceRoot: '选择 MCP 临时工作目录',
+    draftRoot: '选择剪映草稿目录',
+    jyDraftc: '选择 jy-draftc.exe',
+    jianyingDir: '选择剪映引擎目录',
+  })[field]
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title,
+    properties: isFile ? ['openFile'] : ['openDirectory', 'createDirectory'],
+    ...(isFile ? { filters: [{ name: 'Windows executable', extensions: ['exe'] }] } : {}),
   })
-  if (approval.response !== 0) throw new Error('已取消剪映 MCP 安装')
-
-  try {
-    mkdirSync(jianyingMcpDirectory, { recursive: true })
-    if (!existsSync(jianyingMcpPython)) {
-      await execFileAsync('py.exe', ['-3.12', '-m', 'venv', path.dirname(path.dirname(jianyingMcpPython))], {
-        windowsHide: true, timeout: 120_000, maxBuffer: 32_768,
-      })
-    }
-    let installedVersion = ''
-    if (existsSync(jianyingMcpExecutable)) {
-      try {
-        const current = await execFileAsync(jianyingMcpExecutable, ['--version'], {
-          windowsHide: true, timeout: 15_000, maxBuffer: 4_096,
-        })
-        installedVersion = `${current.stdout}\n${current.stderr}`
-      } catch { /* repair a broken app-managed environment below */ }
-    }
-    if (!installedVersion.includes('0.1.1')) {
-      await execFileAsync(jianyingMcpPython, [
-        '-m', 'pip', 'install', '--no-input', '--disable-pip-version-check', '--upgrade', '--force-reinstall',
-        `git+${JIANYING_MCP_REPOSITORY}.git@${JIANYING_MCP_COMMIT}`,
-      ], { windowsHide: true, timeout: 600_000, maxBuffer: 128_000 })
-    }
-    const version = await execFileAsync(jianyingMcpExecutable, ['--version'], {
-      windowsHide: true, timeout: 15_000, maxBuffer: 4_096,
-    })
-    if (!`${version.stdout}\n${version.stderr}`.includes('0.1.1')) {
-      throw new Error('剪映 MCP 版本检查未通过；需要 v0.1.1')
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith('剪映 MCP 版本检查')) throw error
-    if (isRecord(error) && error.code === 'ENOENT') throw new Error('安装剪映 MCP 需要 Python Launcher 和 Python 3.12')
-    throw new Error('剪映 MCP 安装失败；请检查 Python 3.12、GitHub 和 Python 包源网络后重试')
-  }
-
-  const zeroHash = `sha256-${'0'.repeat(64)}`
-  const mcp = {
-    command: jianyingMcpExecutable,
-    args: [],
-    cwd: path.dirname(jianyingMcpExecutable),
-    env: {
-      JIANYING_ASSET_ROOT: assetRoot,
-      JIANYING_WORKSPACE: workspace,
-      JIANYING_DRAFT_ROOT: draftRoot,
-    },
-  }
-  const candidate = {
-    id: 'dsh.jianying.local',
-    adapter: 'jianying-draft-mcp',
-    mcp,
-    requiresInteractiveDesktop: true,
-    capabilities: [],
-    jianyingDraft: {
-      assetRoot,
-      toolSchemaHashes: {
-        getCapabilities: zeroHash,
-        validatePlan: zeroHash,
-        createDraft: zeroHash,
-        installDraft: zeroHash,
-      },
-    },
-  }
-  const { inspectWindowsProvider } = await getAgentModule()
-  const tools = await inspectWindowsProvider(candidate)
-  const requiredTools = {
-    getCapabilities: 'get_capabilities',
-    validatePlan: 'validate_draft_plan',
-    createDraft: 'create_draft',
-    installDraft: 'install_draft',
-  }
-  const toolSchemaHashes = {}
-  for (const [key, name] of Object.entries(requiredTools)) {
-    const tool = tools.find(item => item.name === name)
-    if (!tool?.inputSchemaHash) throw new Error(`剪映 MCP 缺少固定工具或 JSON schema：${name}`)
-    toolSchemaHashes[key] = tool.inputSchemaHash
-  }
-
-  const providers = profile.providers.filter(provider => provider.id !== candidate.id)
-  providers.push({
-    ...candidate,
-    enabled: true,
-    jianyingDraft: { assetRoot, toolSchemaHashes },
-    review: {
-      approved: true,
-      source: `${JIANYING_MCP_REPOSITORY}@${JIANYING_MCP_COMMIT}`,
-      license: 'Apache-2.0',
-      network: input.network,
-      sideEffects: '仅读取素材目录并在剪映草稿目录创建新草稿；不导出、覆盖或删除现有工程。',
-    },
-  })
-  return saveProfile({ profile: { ...profile, providers } })
+  return result.canceled ? undefined : result.filePaths[0]
 }
 
 function closeWindowForTray() {
@@ -858,8 +837,9 @@ function registerApi() {
   handle('agent:stop', stopAgent)
   handle('agent:restart', restartAgent)
   handle('provider:inspect', inspectProvider)
-  handle('jianying:choose-directory', chooseJianyingDirectory)
-  handle('jianying:setup', setupJianyingMcp)
+  handle('provider:choose-directory', chooseProviderDirectory)
+  handle('jianying:save-provider', saveJianyingProvider)
+  handle('jianying:choose-path', chooseJianyingPath)
   handle('diagnostics:open-logs', async () => await shell.openPath(dataDirectory))
   handle('diagnostics:read-logs', readLogs)
   handle('diagnostics:preview', createDiagnosticPreview)
@@ -915,7 +895,7 @@ if (login) {
     app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow() })
     try {
       activeProfile = readProfile()
-      if (activeProfile.startAtLogin) {
+      if (activeProfile.startAtLogin || process.argv.includes('--start-agent')) {
         void startAgent().catch(error => {
           runtimeStatus = { state: 'error', updatedAt: new Date().toISOString(), reason: 'startup-failed' }
           writeFileSync(logPath, `${new Date().toISOString()} desktop startup failed [details hidden]\n`, { encoding: 'utf8', flag: 'a', mode: 0o600 })

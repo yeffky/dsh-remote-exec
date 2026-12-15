@@ -1,14 +1,9 @@
-/** Print local schema fingerprints for the four supported Jianying MCP tools. */
+/** Print the reviewed jy_build schema fingerprint for the configured Jianying edit MCP. */
 import { readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { McpStdioClient, type McpStdioConfig } from './mcp-stdio.ts'
 
-const toolNames = {
-  getCapabilities: 'get_capabilities',
-  validatePlan: 'validate_draft_plan',
-  createDraft: 'create_draft',
-  installDraft: 'install_draft',
-} as const
+const toolNames = { build: 'jy_build' } as const
 
 async function main(): Promise<void> {
   const configPath = process.argv[2]
@@ -16,7 +11,7 @@ async function main(): Promise<void> {
   const parsed: unknown = JSON.parse(readFileSync(configPath, 'utf8'))
   if (!isRecord(parsed) || !Array.isArray(parsed.providers)) throw new TypeError('invalid Windows Agent config')
   const provider = parsed.providers.map(readJianyingProvider).find(item => item !== undefined)
-  if (provider === undefined) throw new Error('no jianying-draft-mcp provider is configured')
+  if (provider === undefined) throw new Error('no jianying-edit-mcp provider is configured')
   const client = new McpStdioClient(provider.mcp)
   try {
     const tools = await client.tools()
@@ -39,7 +34,7 @@ interface JianyingProviderConfig {
 }
 
 function readJianyingProvider(value: unknown): JianyingProviderConfig | undefined {
-  if (!isRecord(value) || value.adapter !== 'jianying-draft-mcp' || typeof value.id !== 'string' || !isRecord(value.mcp)) return undefined
+  if (!isRecord(value) || value.adapter !== 'jianying-edit-mcp' || typeof value.id !== 'string' || !isRecord(value.mcp)) return undefined
   const mcp = value.mcp
   if (typeof mcp.command !== 'string' || !isAbsolute(mcp.command) || !Array.isArray(mcp.args)
     || !mcp.args.every(argument => typeof argument === 'string')) return undefined
@@ -61,7 +56,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-if (process.argv[1]?.toLowerCase().endsWith('inspect-jianying-mcp.js')) {
+if (process.argv[1]?.toLowerCase().endsWith('inspect-jianying-edit-mcp.js')) {
   void main().catch(error => {
     const message = error instanceof Error ? error.message : 'unknown error'
     process.stderr.write(`${message.replace(/[\r\n]/g, ' ').slice(0, 256)}\n`)

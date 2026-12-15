@@ -38,20 +38,49 @@ export interface ExecutionAuthorizationRequest {
   readonly now?: number
 }
 
-/** Capability grant for a non-Shell provider operation. Exactly one resource scope is required. */
+/** Capability grant for a non-Shell provider operation, scoped to a task, project, or exact device operation list. */
 export interface EnvironmentGrant {
   readonly id: string
   readonly deviceId: string
   readonly provider: string
   readonly capability: string
+  /** Device-wide scope is valid only for an exact operation allowlist. */
+  readonly scope?: 'device'
   readonly projectId?: string
   readonly taskId?: string
   readonly mode: ExecutionPolicyMode
-  /** Operations that do not need a second user prompt within this exact task. */
+  /** Operations that do not need a second user prompt within this resource scope. */
   readonly preapprovedOperations?: readonly { readonly id: string; readonly version: string }[]
   readonly expiresAt: string
   readonly revokedAt?: string
 }
+
+/** Grant for one dynamic MCP tool on one authenticated device and resource scope. */
+export interface McpGrant {
+  readonly id: string
+  readonly deviceId: string
+  readonly serverId: string
+  readonly toolName: string
+  readonly projectId?: string
+  readonly taskId?: string
+  readonly mode: ExecutionPolicyMode
+  readonly expiresAt: string
+  readonly revokedAt?: string
+}
+
+export interface McpAuthorizationRequest {
+  readonly deviceId: string
+  readonly serverId: string
+  readonly toolName: string
+  readonly projectId?: string
+  readonly taskId: string
+  readonly now?: number
+}
+
+export type McpAuthorizationDecision =
+  | { readonly kind: 'granted'; readonly grantId: string; readonly mode: 'always' }
+  | { readonly kind: 'review'; readonly mode: 'delegate' | 'ask' }
+  | { readonly kind: 'denied'; readonly mode: 'never'; readonly reason: 'policy' }
 
 /** Resource and provider facts checked before contacting an execution daemon. */
 export interface EnvironmentAuthorizationRequest {
@@ -125,16 +154,24 @@ export function validateEnvironmentGrants(grants: readonly EnvironmentGrant[]): 
     if (!validPolicyId(grant.deviceId) || !validPolicyId(grant.provider) || !validPolicyId(grant.capability)) {
       throw new TypeError(`environment grant ${grant.id} has an invalid device or capability scope`)
     }
-    if ((grant.projectId === undefined) === (grant.taskId === undefined)
+    if (grant.scope !== undefined && grant.scope !== 'device') {
+      throw new TypeError(`environment grant ${grant.id} has an unsupported resource scope`)
+    }
+    if (grant.scope === 'device') {
+      if (grant.projectId !== undefined || grant.taskId !== undefined || grant.mode !== 'always'
+        || !Array.isArray(grant.preapprovedOperations) || grant.preapprovedOperations.length === 0) {
+        throw new TypeError(`environment grant ${grant.id} device scope requires an always grant with operation preapproval and no project/task scope`)
+      }
+    } else if ((grant.projectId === undefined) === (grant.taskId === undefined)
       || (grant.projectId !== undefined && !validPolicyId(grant.projectId))
       || (grant.taskId !== undefined && !validPolicyId(grant.taskId))) {
       throw new TypeError(`environment grant ${grant.id} must have exactly one valid projectId or taskId`)
     }
     if (!Object.hasOwn(STRENGTH, grant.mode)) throw new TypeError(`environment grant ${grant.id} has an unsupported decision mode`)
     if (grant.preapprovedOperations !== undefined) {
-      if (grant.taskId === undefined || grant.mode !== 'always' || !Array.isArray(grant.preapprovedOperations)
+      if ((grant.scope !== 'device' && grant.taskId === undefined) || grant.mode !== 'always' || !Array.isArray(grant.preapprovedOperations)
         || grant.preapprovedOperations.length === 0 || grant.preapprovedOperations.length > 64) {
-        throw new TypeError(`environment grant ${grant.id} operation preapproval must be a non-empty task-scoped always grant`)
+        throw new TypeError(`environment grant ${grant.id} operation preapproval must be a non-empty task- or device-scoped always grant`)
       }
       const operationKeys = new Set<string>()
       for (const operation of grant.preapprovedOperations) {
@@ -152,6 +189,48 @@ export function validateEnvironmentGrants(grants: readonly EnvironmentGrant[]): 
   }
 }
 
+/** Reject malformed dynamic MCP grants before they can authorize a tool call. */
+export function validateMcpGrants(grants: readonly McpGrant[]): void {
+  const ids = new Set<string>()
+  for (const grant of grants) {
+    if (!validPolicyId(grant.id) || ids.has(grant.id)) throw new TypeError(`invalid or duplicate MCP grant id: ${String(grant.id)}`)
+    ids.add(grant.id)
+    if (!validPolicyId(grant.deviceId) || !validPolicyId(grant.serverId)
+      || typeof grant.toolName !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(grant.toolName)) {
+      throw new TypeError(`MCP grant ${grant.id} has an invalid device, server, or tool scope`)
+    }
+    if ((grant.taskId === undefined) === (grant.projectId === undefined)
+      || (grant.taskId !== undefined && !validPolicyId(grant.taskId))
+      || (grant.projectId !== undefined && !validPolicyId(grant.projectId))) {
+      throw new TypeError(`MCP grant ${grant.id} must have exactly one valid projectId or taskId`)
+    }
+    if (!Object.hasOwn(STRENGTH, grant.mode)) throw new TypeError(`MCP grant ${grant.id} has an unsupported decision mode`)
+    if (!validTime(grant.expiresAt) || (grant.revokedAt !== undefined && !validTime(grant.revokedAt))) {
+      throw new TypeError(`MCP grant ${grant.id} has an invalid lifetime`)
+    }
+  }
+}
+
+/** Resolve the strictest active grant for one exact device, server, tool, and task/project. */
+export function decideMcpAuthorization(request: McpAuthorizationRequest,
+  grants: readonly McpGrant[]): McpAuthorizationDecision {
+  const now = request.now ?? Date.now()
+  let selected: McpGrant | undefined
+  for (const grant of grants) {
+    if (grant.deviceId !== request.deviceId || grant.serverId !== request.serverId || grant.toolName !== request.toolName
+      || Date.parse(grant.expiresAt) <= now || grant.revokedAt !== undefined) continue
+    const matches = grant.taskId !== undefined
+      ? grant.taskId === request.taskId
+      : grant.projectId === request.projectId
+    if (!matches) continue
+    if (selected === undefined || STRENGTH[grant.mode] > STRENGTH[selected.mode]) selected = grant
+  }
+  if (selected === undefined) return { kind: 'review', mode: 'ask' }
+  if (selected.mode === 'never') return { kind: 'denied', mode: 'never', reason: 'policy' }
+  if (selected.mode !== 'always') return { kind: 'review', mode: selected.mode }
+  return { kind: 'granted', grantId: selected.id, mode: 'always' }
+}
+
 /** Resolve the strictest active grant for an exact device/provider/capability/resource scope. */
 export function decideEnvironmentAuthorization(request: EnvironmentAuthorizationRequest,
   grants: readonly EnvironmentGrant[]): EnvironmentAuthorizationDecision {
@@ -162,14 +241,17 @@ export function decideEnvironmentAuthorization(request: EnvironmentAuthorization
     if (grant.deviceId !== request.deviceId || grant.provider !== request.provider
       || grant.capability !== request.capability || Date.parse(grant.expiresAt) <= now
       || grant.revokedAt !== undefined) continue
-    const matches = grant.taskId !== undefined
-      ? grant.taskId === request.taskId
-      : grant.projectId === request.projectId
-    if (!matches) continue
-    const preapprovedOperation = request.operation !== undefined && request.operationVersion !== undefined
-      && grant.taskId === request.taskId && grant.mode === 'always'
+    const exactOperation = request.operation !== undefined && request.operationVersion !== undefined
       && grant.preapprovedOperations?.some(operation => operation.id === request.operation
         && operation.version === request.operationVersion) === true
+    const matches = grant.scope === 'device'
+      ? exactOperation
+      : grant.taskId !== undefined
+        ? grant.taskId === request.taskId
+        : grant.projectId === request.projectId
+    if (!matches) continue
+    const preapprovedOperation = request.operation !== undefined && request.operationVersion !== undefined
+      && grant.mode === 'always' && exactOperation
       ? { id: request.operation, version: request.operationVersion }
       : undefined
     if (selected === undefined || STRENGTH[grant.mode] > STRENGTH[selected.mode]

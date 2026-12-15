@@ -7,7 +7,9 @@ const invoke = (channel, validate = () => true) => (...args) => {
 const noArguments = args => args.length === 0
 const oneTunnelName = args => args.length === 1 && ['agent', 'web'].includes(args[0])
 const oneBoolean = args => args.length === 1 && typeof args[0] === 'boolean'
-const oneJianyingDirectory = args => args.length === 1 && ['assetRoot', 'workspace', 'draftRoot'].includes(args[0])
+const oneProviderDirectory = args => args.length === 1 && ['assetRoot', 'workspaceRoot'].includes(args[0])
+const oneJianyingPath = args => args.length === 1
+  && ['command', 'cwd', 'assetRoot', 'workspaceRoot', 'draftRoot', 'jyDraftc', 'jianyingDir'].includes(args[0])
 const oneRecord = args => args.length === 1 && args[0] !== null && typeof args[0] === 'object' && !Array.isArray(args[0])
 const saveRequest = args => oneRecord(args) && args[0].profile !== null
   && typeof args[0].profile === 'object' && !Array.isArray(args[0].profile)
@@ -20,8 +22,9 @@ contextBridge.exposeInMainWorld('localAgent', Object.freeze({
   stop: invoke('agent:stop', noArguments),
   restart: invoke('agent:restart', noArguments),
   inspectProvider: invoke('provider:inspect', oneRecord),
-  chooseJianyingDirectory: invoke('jianying:choose-directory', oneJianyingDirectory),
-  setupJianying: invoke('jianying:setup', oneRecord),
+  chooseProviderDirectory: invoke('provider:choose-directory', oneProviderDirectory),
+  saveJianyingProvider: invoke('jianying:save-provider', oneRecord),
+  chooseJianyingPath: invoke('jianying:choose-path', oneJianyingPath),
   openLogs: invoke('diagnostics:open-logs', noArguments),
   readLogs: invoke('diagnostics:read-logs', noArguments),
   previewDiagnostics: invoke('diagnostics:preview', noArguments),

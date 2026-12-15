@@ -17,8 +17,11 @@ let startupOperationError = ''
 const byId = id => document.getElementById(id)
 const form = byId('connection-form')
 const providerForm = byId('provider-form')
-const jianyingForm = byId('jianying-form')
+const jianyingEditForm = byId('jianying-edit-form')
+const mappingDialog = byId('mapping-editor')
+const mappingForm = byId('mapping-form')
 const startupDialog = byId('startup-dialog')
+let mappingDraft
 
 function showToast(message, error = false) {
   const toast = byId('toast')
@@ -206,20 +209,11 @@ function render() {
   byId('start-button').disabled = !state.configured || !state.hasToken
   renderCapabilities(capabilities)
   renderProviders(profile.providers ?? [])
+  const hasJianyingProvider = (profile.providers ?? []).some(provider => provider.adapter === 'jianying-edit-mcp')
+  byId('show-jianying-form').textContent = hasJianyingProvider ? '编辑剪映 Provider' : '配置默认剪映 Provider'
   renderConnection(profile)
   renderStartup(profile)
   byId('legacy-import').hidden = !state.legacyConfigAvailable
-  byId('jianying-install-state').textContent = state.jianyingMcpInstalled
-    ? '剪映 MCP v0.1.1 已在应用专用环境中安装；Agent 启动时会检查并托管它。'
-    : '需要 Python 3.12。安装会使用应用专用虚拟环境和固定 commit；只有点击安装按钮后才会下载和运行。'
-  const jianyingEditing = jianyingForm.dataset.editing === 'true'
-  const hasJianyingProvider = Boolean(state.jianyingSettings)
-  byId('show-jianying-form').textContent = hasJianyingProvider ? '编辑剪映 MCP' : '配置剪映 MCP'
-  byId('jianying-form-title').textContent = jianyingEditing ? '编辑剪映草稿 MCP' : '剪映草稿 MCP'
-  byId('setup-jianying').textContent = jianyingEditing
-    ? '保存并重新审核'
-    : state.jianyingMcpInstalled ? '检查并配置剪映 MCP' : '安装、检查并配置'
-  if (jianyingEditing) byId('jianying-install-state').textContent = '修改后会重新检查固定工具和 schema；本机目录审核通过后保存新配置。'
   byId('token-hint').textContent = state.hasToken ? '已安全保存；留空以保留当前 token' : '首次配置必填，至少 32 个字符'
   updateStartupDialog()
 }
@@ -355,19 +349,19 @@ function renderProviders(providers) {
   if (!providers.length) {
     const empty = document.createElement('p')
     empty.className = 'empty-state'
-    empty.textContent = '尚未配置 MCP Provider。'
+    empty.textContent = '尚未登记 Provider。剪映 Provider 可直接配置，其他 MCP 可添加为通用 Provider。'
     list.append(empty)
     return
   }
   for (const provider of providers) {
     const card = document.createElement('article')
     card.className = 'provider-item'
-    const isJianying = provider.adapter === 'jianying-draft-mcp'
+    const isJianying = provider.adapter === 'jianying-edit-mcp'
     const top = document.createElement('div')
     top.className = 'provider-top'
     const name = document.createElement('div')
     name.className = 'provider-name'
-    name.textContent = isJianying ? '剪映草稿 MCP' : provider.id
+    name.textContent = isJianying ? '剪映编辑 MCP' : provider.id
     const reviewed = provider.review?.approved === true
     const status = tag(!reviewed ? '待审核' : provider.enabled === false ? '已停用' : 'Agent 启动时运行', !reviewed ? 'warn' : provider.enabled === false ? 'neutral' : 'online')
     top.append(name, status)
@@ -375,20 +369,31 @@ function renderProviders(providers) {
     meta.className = 'provider-meta'
     const toolCount = (provider.capabilities ?? []).reduce((count, capability) => count + capability.operations.length, 0)
     const envCount = provider.mcp?.envKeys?.length ?? 0
+      const exposedToolCount = provider.exposedTools?.length ?? 0
     meta.textContent = isJianying
-      ? 'jianying-draft-mcp v0.1.1 · 固定 operation：media.edit.jianying/draft.create-preview · 进程随 Agent 启停'
-      : `${provider.mcp?.command ?? '未配置可执行文件'} · ${toolCount} 个固定 operation · ${envCount} 个本机环境变量（值已隐藏）`
+        ? `jianying-edit-mcp v0.3.0 · 保留固定 operation · 通用目录允许 ${exposedToolCount} 个工具 · 进程随 Agent 启停`
+        : `${provider.mcp?.command ?? '未配置可执行文件'} · ${toolCount} 个固定 operation · 通用目录允许 ${exposedToolCount} 个工具 · ${envCount} 个本机环境变量（值已隐藏）`
     const operations = document.createElement('div')
     operations.className = 'quiet-list'
     if (isJianying) {
-      const row = document.createElement('div')
-      row.className = 'quiet-row'
-      row.textContent = '只创建新草稿并等待用户在剪映中预览；不导出或覆盖已有项目。'
-      operations.append(row)
+      for (const [label, value] of [
+        ['素材目录', provider.jianyingEdit?.assetRoot],
+        ['MCP 工作目录', provider.jianyingEdit?.workspaceRoot],
+        ['草稿目录', provider.jianyingEdit?.draftRoot],
+      ]) {
+        const row = document.createElement('div')
+        row.className = 'quiet-row'
+        row.textContent = `${label}：${value ?? '未配置'}`
+        operations.append(row)
+      }
+      const note = document.createElement('div')
+      note.className = 'quiet-row'
+      note.textContent = '只生成新的剪映预览草稿，不导出或覆盖已有项目。'
+      operations.append(note)
     }
     for (const capability of provider.capabilities ?? []) {
       for (const operation of capability.operations ?? []) {
-        const row = document.createElement('label')
+        const row = document.createElement('div')
         row.className = 'quiet-row'
         const label = document.createElement('strong')
         label.textContent = `${capability.id}/${operation.id} ← ${operation.mcpTool}`
@@ -397,7 +402,12 @@ function renderProviders(providers) {
         control.checked = operation.enabled !== false && capability.enabled !== false
         control.setAttribute('aria-label', `启用 operation ${operation.id}`)
         control.addEventListener('change', () => updateOperation(provider.id, capability.id, operation.id, control.checked))
-        row.append(label, control)
+        const editMapping = document.createElement('button')
+        editMapping.type = 'button'
+        editMapping.className = 'text-button'
+        editMapping.textContent = '编辑映射'
+        editMapping.addEventListener('click', () => openMappingEditor(undefined, { provider, capability, operation }))
+        row.append(label, editMapping, control)
         operations.append(row)
       }
     }
@@ -409,38 +419,91 @@ function renderProviders(providers) {
     toggle.textContent = !reviewed ? '完成审核后启用' : provider.enabled === false ? '启用配置' : '停用 Provider'
     toggle.disabled = !reviewed
     toggle.addEventListener('click', () => updateProviderEnabled(provider.id, provider.enabled === false))
-    const remove = document.createElement('button')
-    remove.type = 'button'
-    remove.className = 'text-button'
-    remove.textContent = '移除'
-    remove.addEventListener('click', () => removeProvider(provider.id))
     if (isJianying) {
       const edit = document.createElement('button')
       edit.type = 'button'
       edit.className = 'button button-secondary'
-      edit.textContent = '编辑'
-      edit.addEventListener('click', () => showJianyingSetup(true))
-      actions.append(toggle, edit, remove)
+      edit.textContent = '配置'
+      edit.addEventListener('click', () => showJianyingEditor())
+      actions.append(edit, toggle)
     } else {
-      actions.append(toggle, remove)
+      const edit = document.createElement('button')
+      edit.type = 'button'
+      edit.className = 'button button-secondary'
+      edit.textContent = '编辑配置'
+      edit.addEventListener('click', () => showProviderEditor(provider))
+      const remove = document.createElement('button')
+      remove.type = 'button'
+      remove.className = 'text-button'
+      remove.textContent = '移除'
+      remove.addEventListener('click', () => removeProvider(provider.id))
+      actions.append(edit, toggle, remove)
     }
     card.append(top, meta, operations, actions)
     list.append(card)
   }
 }
 
-function showJianyingSetup(edit = false) {
-  const settings = edit ? state?.jianyingSettings : undefined
-  byId('jianying-asset-root').value = settings?.assetRoot ?? ''
-  byId('jianying-workspace').value = settings?.workspace ?? ''
-  byId('jianying-draft-root').value = settings?.draftRoot ?? ''
-  byId('jianying-network').value = settings?.network ?? 'unknown'
-  byId('jianying-review-confirmed').checked = false
-  jianyingForm.dataset.editing = edit ? 'true' : 'false'
-  render()
-  jianyingForm.hidden = false
-  jianyingForm.scrollIntoView({ behavior: 'smooth', block: 'start' })
+function showJianyingEditor() {
+  const settings = state?.jianyingSettings ?? {}
+  for (const field of ['command', 'cwd', 'assetRoot', 'workspaceRoot', 'draftRoot', 'jyDraftc', 'jianyingDir']) {
+    jianyingEditForm.elements[field].value = settings[field] ?? ''
+  }
+  jianyingEditForm.elements.exposedTools.value = (settings.exposedTools ?? []).join('\n')
+  byId('jianying-discovered-tools').replaceChildren()
+  const configured = settings.configured === true
+  byId('jianying-edit-title').textContent = configured ? '编辑剪映 Provider' : '配置默认剪映 Provider'
+  byId('jianying-edit-status').textContent = ''
+  byId('jianying-edit-status').classList.remove('error')
+  jianyingEditForm.hidden = false
+  jianyingEditForm.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
+
+byId('inspect-jianying-provider').addEventListener('click', async event => {
+  const button = event.currentTarget
+  const fields = jianyingEditForm.elements
+  const status = byId('jianying-edit-status')
+  setBusy(button, true, '本机探测中…')
+  status.textContent = '仅在本机启动候选程序探测工具。'
+  status.classList.remove('error')
+  try {
+    const tools = await api.inspectProvider({
+      id: 'dsh.jianying.local',
+      requiresInteractiveDesktop: true,
+      capabilities: [],
+      mcp: {
+        command: fields.command.value.trim(),
+        args: ['-m', 'jianying_edit_mcp.mcp_server'],
+        cwd: fields.cwd.value.trim(),
+        env: { JYC_JY_DRAFTC: fields.jyDraftc.value.trim(), JYC_JIANYING_DIR: fields.jianyingDir.value.trim() },
+      },
+    })
+    const selected = new Set(fields.exposedTools.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean))
+    const container = byId('jianying-discovered-tools')
+    container.replaceChildren()
+    for (const tool of tools) {
+      const row = document.createElement('label')
+      row.className = 'tool-row'
+      const checkbox = document.createElement('input')
+      checkbox.type = 'checkbox'
+      checkbox.checked = selected.has(tool.name)
+      checkbox.setAttribute('aria-label', `允许暴露剪映工具 ${tool.name}`)
+      const name = document.createElement('strong')
+      name.textContent = tool.name
+      checkbox.addEventListener('change', () => {
+        if (checkbox.checked) selected.add(tool.name)
+        else selected.delete(tool.name)
+        fields.exposedTools.value = [...selected].join('\n')
+      })
+      row.append(checkbox, name)
+      container.append(row)
+    }
+    status.textContent = `发现 ${tools.length} 个工具，请逐项勾选允许进入通用 MCP 目录的工具。`
+  } catch (error) {
+    status.textContent = messageOf(error)
+    status.classList.add('error')
+  } finally { setBusy(button, false) }
+})
 
 function setPage(page) {
   if (!pageInfo[page]) return
@@ -534,67 +597,94 @@ async function removeProvider(providerId) {
 }
 
 byId('show-provider-form').addEventListener('click', () => {
-  providerForm.hidden = false
-  providerForm.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  showProviderEditor()
 })
 byId('cancel-provider').addEventListener('click', () => { providerForm.hidden = true })
 
-byId('show-jianying-form').addEventListener('click', () => showJianyingSetup(Boolean(state?.jianyingSettings)))
-byId('cancel-jianying').addEventListener('click', () => {
-  jianyingForm.hidden = true
-  jianyingForm.dataset.editing = 'false'
-  render()
-})
+function showProviderEditor(provider) {
+  providerForm.reset()
+  const fields = providerForm.elements
+  if (provider) {
+    fields.id.value = provider.id
+    fields.id.readOnly = true
+    fields.capabilityId.value = ''
+    fields.command.value = provider.mcp?.command ?? ''
+    fields.args.value = JSON.stringify(provider.mcp?.args ?? [])
+    fields.cwd.value = provider.mcp?.cwd ?? ''
+    fields.env.value = ''
+    fields.assetRoot.value = provider.sandbox?.assetRoot ?? ''
+    fields.workspaceRoot.value = provider.sandbox?.workspaceRoot ?? ''
+    fields.exposedTools.value = (provider.exposedTools ?? []).join('\n')
+    fields.reviewSource.value = provider.review?.source ?? ''
+    fields.reviewLicense.value = provider.review?.license ?? ''
+    fields.reviewNetwork.value = provider.review?.network ?? 'unknown'
+    fields.reviewEffects.value = provider.review?.sideEffects ?? ''
+    fields.requiresInteractiveDesktop.checked = provider.requiresInteractiveDesktop !== false
+    fields.reviewConfirmed.checked = false
+    byId('provider-form-title').textContent = `编辑 MCP Provider · ${provider.id}`
+    byId('provider-form-description').textContent = '环境变量值不会回显。保存时保留已加密的现有凭据。'
+  } else {
+    fields.id.readOnly = false
+    fields.capabilityId.value = ''
+    byId('provider-form-title').textContent = '添加 MCP Provider'
+    byId('provider-form-description').textContent = '配置只保存在本机；环境变量值加密保存且不会回显。'
+  }
+  providerForm.hidden = false
+  providerForm.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
 
-document.querySelectorAll('[data-jianying-directory]').forEach(button => button.addEventListener('click', async event => {
+byId('show-jianying-form').addEventListener('click', showJianyingEditor)
+byId('cancel-jianying-edit').addEventListener('click', () => { jianyingEditForm.hidden = true })
+
+document.querySelectorAll('[data-jianying-path]').forEach(button => button.addEventListener('click', async event => {
   const target = event.currentTarget
   setBusy(target, true, '选择中…')
   try {
-    const selected = await api.chooseJianyingDirectory(target.dataset.jianyingDirectory)
-    if (selected) byId(`jianying-${target.dataset.jianyingDirectory.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`)}`).value = selected
-  } catch (error) {
-    byId('jianying-setup-status').textContent = messageOf(error)
-    byId('jianying-setup-status').classList.add('error')
-  } finally { setBusy(target, false) }
+    const selected = await api.chooseJianyingPath(target.dataset.jianyingPath)
+    if (selected) jianyingEditForm.elements[target.dataset.jianyingPath].value = selected
+  } catch (error) { showToast(messageOf(error), true) }
+  finally { setBusy(target, false) }
 }))
 
-byId('jianying-form').addEventListener('submit', async event => {
+jianyingEditForm.addEventListener('submit', async event => {
   event.preventDefault()
-  const status = byId('jianying-setup-status')
-  const button = byId('setup-jianying')
-  const network = byId('jianying-network').value
-  if (network === 'unknown') {
-    status.textContent = '请先核实并选择该项目的网络行为。'
-    status.classList.add('error')
-    return
-  }
-  if (!byId('jianying-review-confirmed').checked) {
-    status.textContent = '请确认已阅读项目来源、许可证、网络行为和副作用说明。'
-    status.classList.add('error')
-    return
-  }
-  status.textContent = '正在准备 Python 环境、检查固定工具并配置 Provider；安装期间不会启动 Agent。'
+  const button = byId('save-jianying-edit')
+  const status = byId('jianying-edit-status')
+  status.textContent = '正在校验路径并保存…'
   status.classList.remove('error')
-  setBusy(button, true, '安装与检查中…')
+  setBusy(button, true, '保存中…')
   try {
-    const result = await api.setupJianying({
-      assetRoot: byId('jianying-asset-root').value.trim(),
-      workspace: byId('jianying-workspace').value.trim(),
-      draftRoot: byId('jianying-draft-root').value.trim(),
-      network,
-      reviewConfirmed: true,
+    const fields = jianyingEditForm.elements
+    const result = await api.saveJianyingProvider({
+      command: fields.command.value.trim(),
+      cwd: fields.cwd.value.trim(),
+      assetRoot: fields.assetRoot.value.trim(),
+      workspaceRoot: fields.workspaceRoot.value.trim(),
+      draftRoot: fields.draftRoot.value.trim(),
+      jyDraftc: fields.jyDraftc.value.trim(),
+      jianyingDir: fields.jianyingDir.value.trim(),
+      exposedTools: [...new Set(fields.exposedTools.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean))],
     })
     state = result.state
     configurationDirty = true
-    jianyingForm.hidden = true
-    jianyingForm.dataset.editing = 'false'
+    jianyingEditForm.hidden = true
     render()
-    showToast('剪映 MCP 配置已保存；点击右上角按钮以应用并重启 Agent。')
+    showToast('剪映 Provider 配置已保存；重启 Agent 后应用更改。')
   } catch (error) {
     status.textContent = messageOf(error)
     status.classList.add('error')
-  } finally { setBusy(button, false); render() }
+  } finally { setBusy(button, false) }
 })
+
+document.querySelectorAll('[data-provider-directory]').forEach(button => button.addEventListener('click', async event => {
+  const target = event.currentTarget
+  setBusy(target, true, '选择中…')
+  try {
+    const selected = await api.chooseProviderDirectory(target.dataset.providerDirectory)
+    if (selected) providerForm.elements[target.dataset.providerDirectory].value = selected
+  } catch (error) { showToast(messageOf(error), true) }
+  finally { setBusy(target, false) }
+}))
 
 function readProviderDraft() {
   const fields = providerForm.elements
@@ -606,6 +696,10 @@ function readProviderDraft() {
     const separator = line.indexOf('=')
     if (separator < 1) throw new Error('环境变量请按 NAME=value 每行填写')
     env[line.slice(0, separator).trim()] = line.slice(separator + 1)
+  }
+  const sandbox = {
+    ...(fields.assetRoot.value.trim() ? { assetRoot: fields.assetRoot.value.trim() } : {}),
+    ...(fields.workspaceRoot.value.trim() ? { workspaceRoot: fields.workspaceRoot.value.trim() } : {}),
   }
   return {
     id: fields.id.value.trim(),
@@ -619,6 +713,8 @@ function readProviderDraft() {
       sideEffects: fields.reviewEffects.value.trim(),
     },
     mcp: { command: fields.command.value.trim(), args, ...(fields.cwd.value.trim() ? { cwd: fields.cwd.value.trim() } : {}), ...(Object.keys(env).length ? { env } : {}) },
+    exposedTools: [...new Set(fields.exposedTools.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean))],
+    ...(Object.keys(sandbox).length ? { sandbox } : {}),
     enabled: false,
     capabilities: [],
   }
@@ -653,12 +749,21 @@ function renderDiscoveredTools(tools) {
     const description = document.createElement('small')
     description.textContent = `${tool.description ?? '未提供描述'} · ${tool.inputSchemaHash ?? '没有可固定的 JSON schema 指纹'}`
     copy.append(name, description)
+    if (tool.inputSchema) {
+      const schemaDetails = document.createElement('details')
+      const schemaSummary = document.createElement('summary')
+      schemaSummary.textContent = '查看已清理的输入 schema'
+      const schemaText = document.createElement('pre')
+      schemaText.textContent = JSON.stringify(tool.inputSchema, null, 2)
+      schemaDetails.append(schemaSummary, schemaText)
+      copy.append(schemaDetails)
+    }
     const map = document.createElement('button')
     map.type = 'button'
     map.className = 'button button-secondary'
-    map.textContent = '加入待审核映射'
-    map.disabled = !tool.inputSchemaHash
-    map.addEventListener('click', () => addToolMapping(tool))
+    map.textContent = '配置 operation 映射'
+    map.disabled = !tool.inputSchemaHash || !tool.inputSchema
+    map.addEventListener('click', () => openMappingEditor(tool))
     row.append(copy, map)
     container.append(row)
   }
@@ -669,43 +774,168 @@ function safeOperationId(toolName) {
   return normalized || `operation-${Date.now()}`
 }
 
-function addToolMapping(tool) {
+function openMappingEditor(tool, existing) {
   try {
-    const draft = readProviderDraft()
-    const providers = [...state.profile.providers]
-    let provider = providers.find(item => item.id === draft.id)
+    const currentProvider = existing?.provider
+    const providerDraft = currentProvider ? undefined : readProviderDraft()
+    mappingDraft = {
+      providerId: currentProvider?.id ?? providerDraft.id,
+      providerDraft,
+      tool: tool ?? { name: existing.operation.mcpTool, inputSchemaHash: existing.operation.schemaHash },
+      existing,
+    }
+    const fields = mappingForm.elements
+    const operation = existing?.operation
+    const defaultTextOutput = { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false }
+    fields.capabilityId.value = existing?.capability.id ?? providerDraft.capabilityId
+    fields.capabilityVersion.value = existing?.capability.version ?? '1'
+    fields.operationId.value = operation?.id ?? safeOperationId(tool.name)
+    fields.operationVersion.value = operation?.version ?? '1'
+    fields.approval.value = operation?.approval ?? 'local'
+    fields.sideEffects.value = JSON.stringify(operation?.sideEffects ?? ['provider-defined'])
+    fields.inputSchema.value = JSON.stringify(operation?.inputSchema ?? tool.inputSchema, null, 2)
+    fields.outputSchema.value = JSON.stringify(operation?.outputSchema ?? (tool.outputSchema?.type === 'object' ? tool.outputSchema : defaultTextOutput), null, 2)
+    fields.argumentMap.value = operation?.argumentMap === undefined ? '' : JSON.stringify(operation.argumentMap, null, 2)
+    fields.outputMap.value = operation?.outputMap === undefined ? '' : JSON.stringify(operation.outputMap, null, 2)
+    fields.timeoutMs.value = String(operation?.limits.timeoutMs ?? 15_000)
+    fields.maxInputBytes.value = String(operation?.limits.maxInputBytes ?? 65_536)
+    fields.maxOutputBytes.value = String(operation?.limits.maxOutputBytes ?? 65_536)
+    fields.idempotent.checked = operation?.idempotent ?? false
+    fields.cancellable.checked = operation?.cancellable ?? false
+    byId('mapping-title').textContent = operation ? '编辑 MCP operation 映射' : '配置 MCP operation 映射'
+    byId('mapping-tool-name').textContent = `${mappingDraft.providerId} · ${mappingDraft.tool.name} · ${mappingDraft.tool.inputSchemaHash ?? '缺少 schema 指纹'}`
+    byId('mapping-status').textContent = ''
+    byId('mapping-status').classList.remove('error')
+    mappingDialog.showModal()
+  } catch (error) { showToast(messageOf(error), true) }
+}
+
+function parseOptionalObject(text, label) {
+  if (!text.trim()) return undefined
+  let value
+  try { value = JSON.parse(text) } catch { throw new Error(`${label} 不是有效 JSON`) }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${label} 必须是 JSON object`)
+  return value
+}
+
+mappingForm.addEventListener('submit', async event => {
+  event.preventDefault()
+  const status = byId('mapping-status')
+  try {
+    if (!mappingDraft?.tool?.inputSchemaHash) throw new Error('MCP 工具缺少 schema 指纹，不能保存映射')
+    const fields = mappingForm.elements
+    let inputSchema
+    let outputSchema
+    let sideEffects
+    try { inputSchema = JSON.parse(fields.inputSchema.value); outputSchema = JSON.parse(fields.outputSchema.value); sideEffects = JSON.parse(fields.sideEffects.value) }
+    catch { throw new Error('输入/输出 schema 与副作用标签必须是有效 JSON') }
+    if (!Array.isArray(sideEffects) || !sideEffects.every(item => typeof item === 'string' && item.length > 0)) throw new Error('副作用标签必须是字符串数组')
+    const argumentMap = parseOptionalObject(fields.argumentMap.value, '参数映射')
+    const outputMap = parseOptionalObject(fields.outputMap.value, '输出投影')
+    const limits = {
+      timeoutMs: Number(fields.timeoutMs.value),
+      maxInputBytes: Number(fields.maxInputBytes.value),
+      maxOutputBytes: Number(fields.maxOutputBytes.value),
+    }
+    if (!Number.isSafeInteger(limits.timeoutMs) || limits.timeoutMs < 1_000 || limits.timeoutMs > 300_000
+      || !Number.isSafeInteger(limits.maxInputBytes) || limits.maxInputBytes < 1 || limits.maxInputBytes > 1_048_576
+      || !Number.isSafeInteger(limits.maxOutputBytes) || limits.maxOutputBytes < 1 || limits.maxOutputBytes > 1_048_576) {
+      throw new Error('Operation 限制超出允许范围')
+    }
+    const capabilityId = fields.capabilityId.value.trim()
+    const operationId = fields.operationId.value.trim()
+    if (!capabilityId || !operationId || !fields.capabilityVersion.value.trim() || !fields.operationVersion.value.trim()) {
+      throw new Error('Capability 和 operation ID / 版本不能为空')
+    }
+    const operation = {
+      id: operationId,
+      version: fields.operationVersion.value.trim(),
+      input: 'json', output: 'json',
+      idempotent: fields.idempotent.checked,
+      cancellable: fields.cancellable.checked,
+      sideEffects,
+      approval: fields.approval.value,
+      limits,
+      inputSchema,
+      outputSchema,
+      ...(argumentMap === undefined ? {} : { argumentMap }),
+      ...(outputMap === undefined ? {} : { outputMap }),
+      mcpTool: mappingDraft.tool.name,
+      schemaHash: mappingDraft.tool.inputSchemaHash,
+      enabled: mappingDraft.existing?.operation.enabled ?? true,
+    }
+    const originalProviders = structuredClone(state.profile.providers)
+    const providers = structuredClone(state.profile.providers)
+    let provider = providers.find(item => item.id === mappingDraft.providerId)
     if (!provider) {
-      provider = { id: draft.id, enabled: false, review: draft.review, mcp: draft.mcp, requiresInteractiveDesktop: draft.requiresInteractiveDesktop, capabilities: [] }
+      const draft = mappingDraft.providerDraft
+      if (!draft) throw new Error('找不到 MCP Provider 配置')
+      provider = { id: draft.id, enabled: false, review: draft.review, mcp: draft.mcp, sandbox: draft.sandbox,
+        requiresInteractiveDesktop: draft.requiresInteractiveDesktop, capabilities: [] }
       providers.push(provider)
     }
-    provider.review = draft.review
-    provider.mcp = draft.mcp
-    provider.requiresInteractiveDesktop = draft.requiresInteractiveDesktop
-    let capability = provider.capabilities.find(item => item.id === draft.capabilityId)
+    if (mappingDraft.providerDraft) {
+      provider.review = mappingDraft.providerDraft.review
+      provider.mcp = mappingDraft.providerDraft.mcp
+      provider.sandbox = mappingDraft.providerDraft.sandbox
+      provider.requiresInteractiveDesktop = mappingDraft.providerDraft.requiresInteractiveDesktop
+    }
+    let capability = provider.capabilities.find(item => item.id === capabilityId)
     if (!capability) {
-      capability = { id: draft.capabilityId, version: '1', enabled: true, operations: [] }
+      capability = { id: capabilityId, version: fields.capabilityVersion.value.trim(), enabled: true, operations: [] }
       provider.capabilities.push(capability)
     }
-    const operationId = safeOperationId(tool.name)
-    if (capability.operations.some(item => item.mcpTool === tool.name)) throw new Error('这个工具已经映射到该 capability')
-    capability.operations.push({
-      id: operationId, version: '1', input: 'json', output: 'json', idempotent: false, cancellable: false,
-      sideEffects: ['provider-defined'], approval: 'local', limits: { timeoutMs: 15_000, maxInputBytes: 65_536, maxOutputBytes: 65_536 },
-      mcpTool: tool.name, schemaHash: tool.inputSchemaHash, enabled: true,
-    })
+    const editingSameCapability = mappingDraft.existing?.capability.id === capabilityId
+    if (capability.operations.some(item => item.id === operation.id
+      && !(editingSameCapability && item.id === mappingDraft.existing?.operation.id))) {
+      throw new Error('该 capability 已存在相同 operation ID')
+    }
+    if (capability.operations.some(item => item.mcpTool === operation.mcpTool
+      && !(editingSameCapability && item.id === mappingDraft.existing?.operation.id))) {
+      throw new Error('该 MCP tool 已映射到此 capability')
+    }
+    capability.version = fields.capabilityVersion.value.trim()
+    if (mappingDraft.existing) {
+      const { provider: _provider, capability: _capability, operation: current } = mappingDraft.existing
+      const storedProvider = providers.find(item => item.id === _provider.id)
+      const previousCapability = storedProvider?.capabilities.find(item => item.id === _capability.id)
+      const index = previousCapability?.operations.findIndex(item => item.id === current.id && item.mcpTool === current.mcpTool)
+      if (!previousCapability || index === undefined || index < 0) throw new Error('原 operation 映射已变化，请刷新后重试')
+      if (previousCapability === capability) previousCapability.operations[index] = operation
+      else {
+        previousCapability.operations.splice(index, 1)
+        capability.operations.push(operation)
+        if (previousCapability.operations.length === 0) storedProvider.capabilities = storedProvider.capabilities.filter(item => item !== previousCapability)
+      }
+    } else capability.operations.push(operation)
     state.profile.providers = providers
-    renderProviders(providers)
-    showToast(`已加入待审核映射 ${capability.id}/${operationId}；保存前不会发布。`)
+    if (mappingDraft.existing) {
+      const saved = await saveProfile({ ...state.profile, providers })
+      if (!saved) {
+        state.profile.providers = originalProviders
+        renderProviders(originalProviders)
+        return
+      }
+      mappingDialog.close()
+      showToast(`已保存并重新审核 ${capabilityId}/${operationId} 映射。`)
+    } else {
+      renderProviders(providers)
+      mappingDialog.close()
+      showToast(`已配置 ${capabilityId}/${operationId} 映射；请提交 Provider 表单以保存并审核。`)
+    }
   } catch (error) {
-    showToast(messageOf(error), true)
+    status.textContent = messageOf(error)
+    status.classList.add('error')
   }
-}
+})
+
+byId('cancel-mapping').addEventListener('click', () => mappingDialog.close())
 
 providerForm.addEventListener('submit', async event => {
   event.preventDefault()
   try {
     const draft = readProviderDraft()
-    if (!draft.id || !draft.capabilityId || !draft.mcp.command) throw new Error('请填写 Provider ID、Capability ID 和可执行文件路径')
+    if (!draft.id || !draft.mcp.command) throw new Error('请填写 Provider ID 和可执行文件路径')
     const providers = [...state.profile.providers]
     const existing = providers.findIndex(provider => provider.id === draft.id)
     const previous = existing >= 0 ? providers[existing] : undefined
@@ -722,6 +952,8 @@ providerForm.addEventListener('submit', async event => {
       enabled: previous?.enabled ?? false,
       review,
       mcp: draft.mcp,
+      exposedTools: draft.exposedTools,
+      sandbox: draft.sandbox,
       requiresInteractiveDesktop: draft.requiresInteractiveDesktop,
       capabilities: previous?.capabilities ?? [],
     }

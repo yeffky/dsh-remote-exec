@@ -32,7 +32,7 @@ const operation: OperationDescriptor = {
   limits: { timeoutMs: 300_000, maxInputBytes: 65_536, maxOutputBytes: 8_192 },
 }
 
-const listAssetsOperation: OperationDescriptor = {
+export const jianyingAssetsListOperation: OperationDescriptor = {
   id: 'assets.list',
   version: '1',
   input: 'json',
@@ -72,7 +72,7 @@ export function createJianyingDraftProvider(providerId: string, client: McpStdio
       version: '0.1.1',
       inputKinds: ['json'],
       outputKinds: ['json'],
-      operations: [listAssetsOperation, operation],
+      operations: [jianyingAssetsListOperation, operation],
       probe: async () => {
         if (!await probeDesktop()) return { status: 'blocked', reason: 'desktop-session-unavailable' }
         if (!await schemasMatch()) return { status: 'unavailable', reason: 'jianying-mcp-schema-review-required' }
@@ -83,14 +83,14 @@ export function createJianyingDraftProvider(providerId: string, client: McpStdio
           : { status: 'unavailable', reason: 'jianying-mcp-version-or-draft-root-unavailable' }
       },
       handlers: {
-        [listAssetsOperation.id]: async input => listAssets(assetRoot, input),
+        [jianyingAssetsListOperation.id]: async input => listJianyingAssets(assetRoot, input),
         [operation.id]: async (input, signal) => createPreview(client, assetRoot, input, signal, schemasMatch),
       },
     }],
   }
 }
 
-function listAssets(assetRoot: string, input: Readonly<Record<string, JsonValue>>): Readonly<Record<string, JsonValue>> {
+export function listJianyingAssets(assetRoot: string, input: Readonly<Record<string, JsonValue>>): Readonly<Record<string, JsonValue>> {
   const directory = input.directory ?? ''
   const offset = input.offset ?? 0
   const limit = input.limit ?? 20
@@ -146,8 +146,8 @@ function safeAssetSegment(segment: string): boolean {
 async function createPreview(client: McpStdioClient, assetRoot: string, input: Readonly<Record<string, JsonValue>>,
   signal: AbortSignal, schemasMatch: () => Promise<boolean>): Promise<Readonly<Record<string, JsonValue>>> {
   if (!hasOnlyKeys(input, ['plan'])) throw new TypeError('Jianying draft input contains an unsupported field')
-  const plan = readPlan(input.plan)
-  for (const asset of plan.assets) resolveAsset(assetRoot, asset.path)
+  const plan = readJianyingPlan(input.plan)
+  for (const asset of plan.assets) resolveJianyingAsset(assetRoot, asset.path)
   if (!await schemasMatch()) throw new Error('Jianying MCP schema changed after capability advertisement')
   const tempDirectory = mkdtempSync(join(assetRoot, '.dsh-jianying-plan-'))
   const planPath = join(tempDirectory, 'plan.json')
@@ -176,7 +176,10 @@ async function createPreview(client: McpStdioClient, assetRoot: string, input: R
   }
 }
 
-function readPlan(value: JsonValue | undefined): JianyingPlan {
+export function readJianyingPlan(value: JsonValue | undefined): JianyingPlan {
+  if (isRecord(value) && Object.hasOwn(value, 'main_track')) {
+    throw new TypeError('Jianying draft plans use "main" for the primary timeline array, not "main_track"')
+  }
   if (!isRecord(value) || !hasOnlyKeys(value, ['schema_version', 'name', 'width', 'height', 'fps', 'assets', 'main', 'overlays', 'captions', 'caption_size', 'caption_y'])
     || value.schema_version !== '1.0' || typeof value.name !== 'string' || !isSafeDraftName(value.name)
     || !Array.isArray(value.assets) || value.assets.length === 0 || value.assets.length > 200
@@ -187,7 +190,7 @@ function readPlan(value: JsonValue | undefined): JianyingPlan {
     if (!isRecord(asset) || !hasOnlyKeys(asset, ['id', 'path']) || typeof asset.id !== 'string'
       || !/^[A-Za-z0-9_-]{1,80}$/.test(asset.id) || typeof asset.path !== 'string'
       || asset.path.length === 0 || asset.path.length > 1024) {
-      throw new TypeError('invalid Jianying media reference')
+      throw new TypeError('Invalid Jianying media reference. Asset IDs must use 1–80 ASCII letters, digits, underscores, or hyphens. Keep the file extension in path.')
     }
     return { id: asset.id, path: asset.path }
   })
@@ -202,11 +205,12 @@ function readPlan(value: JsonValue | undefined): JianyingPlan {
     || !isJsonRecord(value)) throw new TypeError('invalid Jianying timeline')
   if (Array.isArray(value.overlays) && value.overlays.length > 5_000
     || Array.isArray(value.captions) && value.captions.length > 5_000) throw new TypeError('Jianying plan has too many timeline entries')
-  validateTimeline(value)
-  return value
+  const plan = value as unknown as JianyingPlan
+  validateTimeline(plan)
+  return plan
 }
 
-function resolveAsset(assetRoot: string, assetPath: string): string {
+export function resolveJianyingAsset(assetRoot: string, assetPath: string): string {
   if (assetPath.length === 0 || assetPath.length > 1024 || assetPath.includes('\\') || assetPath.includes(':')
     || assetPath.startsWith('/') || assetPath.split('/').some(part => part === '' || part === '.' || part === '..')) {
     throw new TypeError('Jianying media must use an authorized relative path')
@@ -237,7 +241,7 @@ function isRecord(value: unknown): value is Record<string, JsonValue> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function isJsonRecord(value: Record<string, JsonValue>): value is Record<string, JsonValue> & JianyingPlan {
+function isJsonRecord(value: Record<string, JsonValue>): boolean {
   if (!isOptionalInteger(value.width, 64, 7680) || !isOptionalInteger(value.height, 64, 7680)
     || (value.fps !== undefined && (typeof value.fps !== 'number' || ![24, 25, 30, 50, 60].includes(value.fps)))
     || !isOptionalNumber(value.caption_size, 1, 40) || !isOptionalNumber(value.caption_y, -1, 1)) return false
@@ -275,9 +279,11 @@ function validateTimeline(plan: JianyingPlan): void {
       const end = typeof start === 'number' ? start + Number(clip.duration_us) : NaN
       if (typeof start !== 'number' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
         || start < cursor || end > duration || (name === 'main' && start !== cursor)
-        || frameIndex(start, fps) !== start || frameIndex(end, fps) !== end
         || frameIndex(end, fps) <= frameIndex(start, fps)) {
         throw new TypeError(`invalid or overlapping Jianying ${name} timeline`)
+      }
+      if (frameIndex(start, fps) !== start || frameIndex(end, fps) !== end) {
+        throw new TypeError(`Jianying ${name} timeline timestamps must align to ${fps} fps frame boundaries`)
       }
       if (name !== 'captions' && (typeof clip.source_start_us !== 'number'
         || frameIndex(clip.source_start_us, fps) !== clip.source_start_us
@@ -289,8 +295,8 @@ function validateTimeline(plan: JianyingPlan): void {
   }
 }
 
-function clipEnd(value: JsonValue): number {
-  if (!isRecord(value) || typeof value.target_start_us !== 'number' || typeof value.duration_us !== 'number') return NaN
+function clipEnd(value: JianyingPlanClip): number {
+  if (typeof value.target_start_us !== 'number' || typeof value.duration_us !== 'number') return NaN
   return value.target_start_us + value.duration_us
 }
 
@@ -307,8 +313,32 @@ function isOptionalNumber(value: JsonValue | undefined, minimum: number, maximum
   return value === undefined || typeof value === 'number' && Number.isFinite(value) && value >= minimum && value <= maximum
 }
 
-interface JianyingPlan extends Record<string, JsonValue> {
+export interface JianyingPlan {
   readonly name: string
-  readonly assets: readonly { readonly id: string; readonly path: string }[]
-  readonly main: readonly JsonValue[]
+  readonly width?: number
+  readonly height?: number
+  readonly fps?: number
+  readonly assets: readonly JianyingPlanAsset[]
+  readonly main: readonly JianyingPlanClip[]
+  readonly overlays?: readonly JianyingPlanClip[]
+  readonly captions?: readonly JianyingPlanCaption[]
+}
+
+export interface JianyingPlanAsset {
+  readonly id: string
+  readonly path: string
+}
+
+export interface JianyingPlanClip {
+  readonly asset_id: string
+  readonly source_start_us: number
+  readonly target_start_us: number
+  readonly duration_us: number
+  readonly volume?: number
+}
+
+export interface JianyingPlanCaption {
+  readonly text: string
+  readonly target_start_us: number
+  readonly duration_us: number
 }

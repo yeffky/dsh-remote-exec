@@ -13,11 +13,11 @@ import { Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { RemoteHub } from './hub.ts'
 import type { CapabilityManifest, CapabilitySnapshot } from '../shared/capabilities.ts'
-import type { ExecutionCapabilityStatus, ExecutionDevice, ExecutionDeviceStatus } from './hub.ts'
-import type { EnvironmentGrant, ExecutionGrant } from './execution-policy.ts'
+import type { ExecutionCapabilityStatus, ExecutionDevice, ExecutionDeviceStatus, McpToolInvocationRequest } from './hub.ts'
+import type { EnvironmentGrant, ExecutionGrant, McpGrant } from './execution-policy.ts'
 import type { EnvironmentInvocationRequest } from './hub.ts'
 import type { CreateDeliveryInput, DeliveryRecord } from './delivery-store.ts'
-import type { EnvironmentProgressParams, EnvironmentResultParams, JsonValue } from '../shared/protocol.ts'
+import type { EnvironmentProgressParams, EnvironmentResultParams, JsonValue, McpToolsListResult } from '../shared/protocol.ts'
 import { AuditJournal } from './audit-journal.ts'
 
 export const Config: ReturnType<typeof z.object> = z.object({
@@ -44,11 +44,18 @@ export const Config: ReturnType<typeof z.object> = z.object({
     environmentGrants: z.array(z.object({
       id: z.string(), deviceId: z.string(), provider: z.string(), capability: z.string(),
       projectId: z.union([z.string(), null] as const), taskId: z.union([z.string(), null] as const),
+      scope: z.union([z.string(), null] as const),
       mode: z.union(['always', 'delegate', 'ask', 'never'] as const), expiresAt: z.string(),
-      preapprovedOperations: z.array(z.object({ id: z.string(), version: z.string() })).optional(),
+      preapprovedOperations: z.union([z.array(z.object({ id: z.string(), version: z.string() })), null] as const),
       revokedAt: z.union([z.string(), null] as const),
     })).default([]),
-  }).default({ grants: [] }),
+    mcpGrants: z.array(z.object({
+      id: z.string(), deviceId: z.string(), serverId: z.string(), toolName: z.string(),
+      projectId: z.union([z.string(), null] as const), taskId: z.union([z.string(), null] as const),
+      mode: z.union(['always', 'delegate', 'ask', 'never'] as const), expiresAt: z.string(),
+      revokedAt: z.union([z.string(), null] as const),
+    })).default([]),
+  }).default({ grants: [], mcpGrants: [] }),
   authorizationFile: z.string().default('').description('授权规则持久化 JSON 文件；留空表示仅在当前进程保留。'),
   auditDirectory: z.string().default('').description('Shell 与 typed capability invocation 的 JSONL 审计目录；留空时只写宿主日志。'),
   auditRetentionDays: z.number().default(30).description('审计保留天数，范围 1 到 3650。'),
@@ -83,7 +90,11 @@ export type ConfigType = {
   compatibilityMode?: 'reject' | 'shell-only'
   authorization?: {
     grants: Array<Omit<ExecutionGrant, 'revokedAt'> & { revokedAt?: string | null }>
-    environmentGrants: Array<Omit<EnvironmentGrant, 'projectId' | 'taskId' | 'revokedAt'> & {
+    environmentGrants: Array<Omit<EnvironmentGrant, 'projectId' | 'taskId' | 'scope' | 'preapprovedOperations' | 'revokedAt'> & {
+      projectId?: string | null; taskId?: string | null; scope?: string | null
+      preapprovedOperations?: EnvironmentGrant['preapprovedOperations'] | null; revokedAt?: string | null
+    }>
+    mcpGrants: Array<Omit<McpGrant, 'projectId' | 'taskId' | 'revokedAt'> & {
       projectId?: string | null; taskId?: string | null; revokedAt?: string | null
     }>
   }
@@ -129,12 +140,25 @@ export class RemoteExecHub extends Service<never> {
           capabilities: grant.capabilities, expiresAt: grant.expiresAt,
           ...(typeof grant.revokedAt === 'string' ? { revokedAt: grant.revokedAt } : {}),
         })),
-        environmentGrants: (config.authorization?.environmentGrants ?? []).map(grant => ({
-          id: grant.id, deviceId: grant.deviceId, provider: grant.provider, capability: grant.capability,
+        environmentGrants: (config.authorization?.environmentGrants ?? []).map(grant => {
+          if (grant.scope !== undefined && grant.scope !== null && grant.scope !== 'device') {
+            throw new TypeError(`environment grant ${grant.id} has an unsupported resource scope`)
+          }
+          return {
+            id: grant.id, deviceId: grant.deviceId, provider: grant.provider, capability: grant.capability,
+            ...(typeof grant.projectId === 'string' ? { projectId: grant.projectId } : {}),
+            ...(typeof grant.taskId === 'string' ? { taskId: grant.taskId } : {}),
+            ...(grant.scope === 'device' ? { scope: 'device' as const } : {}),
+            mode: grant.mode, expiresAt: grant.expiresAt,
+            ...(Array.isArray(grant.preapprovedOperations) ? { preapprovedOperations: grant.preapprovedOperations } : {}),
+            ...(typeof grant.revokedAt === 'string' ? { revokedAt: grant.revokedAt } : {}),
+          }
+        }),
+        mcpGrants: (config.authorization?.mcpGrants ?? []).map(grant => ({
+          id: grant.id, deviceId: grant.deviceId, serverId: grant.serverId, toolName: grant.toolName,
           ...(typeof grant.projectId === 'string' ? { projectId: grant.projectId } : {}),
           ...(typeof grant.taskId === 'string' ? { taskId: grant.taskId } : {}),
           mode: grant.mode, expiresAt: grant.expiresAt,
-          ...(grant.preapprovedOperations === undefined ? {} : { preapprovedOperations: grant.preapprovedOperations }),
           ...(typeof grant.revokedAt === 'string' ? { revokedAt: grant.revokedAt } : {}),
         })),
       },
@@ -162,6 +186,10 @@ export class RemoteExecHub extends Service<never> {
       onEnvironmentAudit: entry => {
         audit.append(entry)
         ctx.logger?.info?.('dsh-remote-exec: capability invocation audit', JSON.stringify(entry))
+      },
+      onMcpAudit: entry => {
+        audit.append(entry)
+        ctx.logger?.info?.('dsh-remote-exec: MCP tool invocation audit', JSON.stringify(entry))
       },
       network: { allowedDomains: config.network?.allowedDomains ?? [] },
       onPeer: (peer) => { ctx.logger?.info?.('dsh-remote-exec: 端侧设备接入 id=%s', peer.id) },
@@ -220,6 +248,38 @@ export class RemoteExecHub extends Service<never> {
     }, signal === undefined ? {} : { signal })
   }
 
+  listMcpTools(deviceId: string, signal?: AbortSignal): Promise<McpToolsListResult> {
+    return this.hub.listMcpTools(deviceId, signal)
+  }
+
+  /** List dynamic MCP tools on one exact device under the current ticket context. */
+  listWorkerMcpTools(scope: { readonly taskId: string; readonly sessionId: string }, deviceId: string,
+    signal?: AbortSignal): Promise<McpToolsListResult> {
+    signal?.throwIfAborted()
+    if (!scope.taskId || !scope.sessionId) throw new TypeError('MCP discovery requires an active Ticket scope')
+    return this.hub.listMcpTools(deviceId, signal)
+  }
+
+  /** Invoke one dynamic MCP tool with trusted Ticket identity supplied by the Worker host. */
+  invokeWorkerMcpTool(scope: { readonly taskId: string; readonly sessionId: string }, target: {
+    readonly deviceId: string
+    readonly serverId: string
+    readonly toolName: string
+    readonly catalogVersion: string
+    readonly schemaHash: string
+    readonly arguments: Readonly<Record<string, JsonValue>>
+    readonly timeoutMs: number
+  }, signal?: AbortSignal) {
+    signal?.throwIfAborted()
+    if (!scope.taskId || !scope.sessionId) throw new TypeError('MCP invocation requires an active Ticket scope')
+    const request: McpToolInvocationRequest = { ...scope, ...target, invocationId: randomUUID() }
+    return this.hub.invokeMcpTool(request, signal === undefined ? {} : { signal })
+  }
+
+  invokeMcpTool(request: McpToolInvocationRequest, signal?: AbortSignal) {
+    return this.hub.invokeMcpTool(request, signal === undefined ? {} : { signal })
+  }
+
   /** Read an immutable summary snapshot for one device. */
   capabilitySnapshot(deviceId: string, snapshotId?: string): CapabilitySnapshot | undefined {
     return this.hub.getCapabilitySnapshot(deviceId, snapshotId)
@@ -249,13 +309,13 @@ export class RemoteExecHub extends Service<never> {
   }
 
   /** Read both legacy Shell and generic capability grants with one optimistic revision. */
-  authorizationSnapshot(): { revision: number; grants: ExecutionGrant[]; environmentGrants: EnvironmentGrant[] } {
+  authorizationSnapshot(): { revision: number; grants: ExecutionGrant[]; environmentGrants: EnvironmentGrant[]; mcpGrants: McpGrant[] } {
     return this.hub.authorizationSnapshot()
   }
 
   /** Replace the policy document atomically while preserving daemon-local hard limits. */
-  updateAuthorization(revision: number, grants: readonly ExecutionGrant[], environmentGrants: readonly EnvironmentGrant[]) {
-    return this.hub.updateAuthorization(revision, grants, environmentGrants)
+  updateAuthorization(revision: number, grants: readonly ExecutionGrant[], environmentGrants: readonly EnvironmentGrant[], mcpGrants?: readonly McpGrant[]) {
+    return this.hub.updateAuthorization(revision, grants, environmentGrants, mcpGrants)
   }
 }
 

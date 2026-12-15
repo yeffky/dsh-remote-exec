@@ -35,17 +35,18 @@ Signing, update delivery, and automatic updates are not configured yet.
    **连接配置**. The endpoint must use `wss://`, except for loopback `ws://`.
 2. Save the profile, then select **启动 Agent**. The page reports online only
    after the Hub accepts the typed readiness handshake.
-3. To add the first Jianying provider, open **MCP Providers → 配置剪映 MCP**.
-   Choose an approved media folder, a separate MCP workspace, and the draft
-   folder configured in Jianying. Review the pinned repository, license,
-   network access, and draft-writing behavior. The app installs the pinned
-   `jianying-draft-mcp` release into an app-managed Python 3.12 environment,
-   checks its four fixed tools and schemas, and saves one fixed adapter. The
-   MCP process starts with the Agent and stops with it; Jianying itself is not
-   launched by the app. A target Windows/Jianying preview check is still needed.
-4. Add a generic MCP Provider only after confirming its local executable source. Run
-   the bounded tool probe, map the tools you need, complete the review, save,
-   and apply the changed profile. Tool discovery alone does not publish a tool.
+3. Jianying is handled by the fixed `jianying-edit-mcp` 0.3.0 adapter. Its MCP
+   process starts with the Agent and stops with it. The Provider card shows the
+   configured media, workspace, and draft folders. The legacy
+   `jianying-draft-mcp` installer and runtime have been removed. The app does
+   not launch Jianying. A target Windows/Jianying preview check is still needed.
+4. Add a generic local stdio MCP Provider only after reviewing its executable
+   source, dependencies, network behavior, and side effects. Run the local tool
+   probe, map selected tools to stable capability operations, configure closed
+   input/output schemas and any argument or output mapping, then complete the
+   review and apply the profile. Discovery alone does not publish tools. Optional
+   asset and workspace roots constrain paths resolved by the gateway. They do
+   not sandbox the MCP process, which runs with the current user's Windows rights.
 5. For a private Hub or Web panel, configure an OpenSSH host alias and enable
    the needed tunnel. The local side always listens on `127.0.0.1` and OpenSSH
    host-key verification remains enabled.

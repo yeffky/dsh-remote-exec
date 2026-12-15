@@ -84,9 +84,11 @@ afterAll(async () => {
 describe('多设备 Shell 路由', () => {
   it('由受信任 Ticket Session 绑定覆盖请求里可伪造的目标字段', async () => {
     calls.length = 0; authorizedDevices.length = 0
-    const spec = shell.resolve({ command: 'hostname', workdir: '/work/ticket-123', dshEnv: {
-      DSH_SESSION_ID: 'worker-ticket-123', DSH_EXECUTION_DEVICE_ID: 'route-wsl',
-    } })
+    const spec = shell.resolve({
+      command: 'hostname', workdir: '/work/ticket-123', dshEnv: {
+        DSH_SESSION_ID: 'worker-ticket-123', DSH_EXECUTION_DEVICE_ID: 'route-wsl',
+      }
+    })
     expect(spec.dshEnv?.DSH_EXECUTION_DEVICE_ID).toBe('route-windows')
     // Workspace initialization uses a separate RPC; this routing test isolates the resolved managed target.
     const execution = await shell.execute({ ...spec, dshEnv: { DSH_EXECUTION_DEVICE_ID: spec.dshEnv!.DSH_EXECUTION_DEVICE_ID! } })

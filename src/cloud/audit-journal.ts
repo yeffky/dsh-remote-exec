@@ -2,7 +2,7 @@
 import { appendFileSync, chmodSync, lstatSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import type { RemoteShellAuditEntry } from './shell-remote.ts'
-import type { EnvironmentAuditEntry } from './hub.ts'
+import type { EnvironmentAuditEntry, McpAuditEntry } from './hub.ts'
 
 const DAY_MS = 24 * 60 * 60 * 1_000
 const AUDIT_FILE = /^execution-(\d{4}-\d{2}-\d{2})\.jsonl$/
@@ -22,7 +22,7 @@ export class AuditJournal {
   }
 
   /** Persist one already-redacted entry before the caller starts remote work. */
-  append(entry: RemoteShellAuditEntry | EnvironmentAuditEntry): void {
+  append(entry: RemoteShellAuditEntry | EnvironmentAuditEntry | McpAuditEntry): void {
     if (this.directory === undefined) return
     const day = new Date().toISOString().slice(0, 10)
     const path = join(this.directory, `execution-${day}.jsonl`)

@@ -6,6 +6,7 @@
  * manifest when it is ready to execute a typed operation.
  */
 import { createHash } from 'node:crypto'
+import { normalizeJsonSchema, type JsonSchema } from './json-schema.ts'
 
 /** Current wire format for capability declarations. */
 export const CAPABILITY_SCHEMA_VERSION = 1 as const
@@ -52,6 +53,10 @@ export interface OperationDescriptor {
   readonly sideEffects: readonly string[]
   readonly approval: CapabilityApproval
   readonly limits: OperationLimits
+  /** Safe, model-facing JSON input contract for operations that accept structured input. */
+  readonly inputSchema?: JsonSchema
+  /** Safe JSON output contract validated before the result is cached or returned. */
+  readonly outputSchema?: JsonSchema
 }
 
 /** Small capability entry suitable for routing decisions. */
@@ -317,5 +322,7 @@ function normalizeOperation(value: unknown, index: number): OperationDescriptor 
       maxOutputBytes: Number(maxOutputBytes),
       ...(maxArtifactBytes === undefined ? {} : { maxArtifactBytes: Number(maxArtifactBytes) }),
     },
+    ...(value.inputSchema === undefined ? {} : { inputSchema: normalizeJsonSchema(value.inputSchema, `manifest.operations[${index}].inputSchema`) }),
+    ...(value.outputSchema === undefined ? {} : { outputSchema: normalizeJsonSchema(value.outputSchema, `manifest.operations[${index}].outputSchema`) }),
   }
 }

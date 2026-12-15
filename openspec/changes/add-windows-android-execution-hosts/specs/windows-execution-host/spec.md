@@ -42,15 +42,27 @@ The Windows host SHALL expose whether the active desktop session can support eac
 - **WHEN** the user is signed out, the desktop is locked, or required UI interaction is unavailable
 - **THEN** the affected operation SHALL be reported as blocked or unavailable with an actionable reason before execution
 
-### Requirement: Windows MCP 工具必须经过本地审核和固定映射
-Windows 宿主 SHALL 将每个对外公布的 MCP 操作映射到一个本地配置的工具，并在分派前校验其输入和输出。工具发现 SHALL NOT 自动向 Hub 或 Router 暴露新发现的 MCP 工具。
+### Requirement: Windows MCP 网关只执行本地审核并显式映射的工具
+Windows 宿主 SHALL 允许用户配置本地 stdio MCP provider，并将其已审核工具映射到稳定的 capability/operation ID。网关 SHALL 在本地校验 operation 输入、映射后的 MCP 参数和输出结果；可配置的参数映射 SHALL 仅能读取 operation 输入中的 JSON Pointer、使用本地常量，或通过显式启用的受限素材/工作目录绑定生成本机路径。结果映射 SHALL 只投影本地配置的字段。工具发现 SHALL NOT 自动向 Hub 或 Router 暴露新发现的 MCP 工具。
 
 #### Scenario: MCP 公布了未登记的工具
 - **WHEN** 已配置的 MCP server 公布了一个没有本地 operation 映射的工具
 - **THEN** 该工具 SHALL 不能被远程调用，也 SHALL NOT 出现在 capability manifest 中
 
+#### Scenario: operation uses a locally configured argument mapping
+- **WHEN** an authorized invocation matches a reviewed operation with an argument mapping
+- **THEN** the gateway SHALL validate the invocation against the operation input schema, resolve only configured bindings, validate the resulting arguments against the current MCP input schema, and call only the pinned MCP tool
+
+#### Scenario: MCP result is projected to a stable operation output
+- **WHEN** the configured MCP tool returns structured data
+- **THEN** the gateway SHALL expose only fields selected by the local output mapping and SHALL validate the projected result against the operation output schema before returning it
+
+#### Scenario: mapping is malformed or references unavailable data
+- **WHEN** a configured pointer, binding, schema, or result field is invalid or unavailable
+- **THEN** the gateway SHALL fail the invocation before calling the MCP tool where possible, and SHALL NOT broaden the mapping or fall back to another tool
+
 #### Scenario: 已配置工具的 schema 发生变化
-- **WHEN** 已配置的 MCP 工具缺失，或记录的输入 schema 或 provider 版本发生变化
+- **WHEN** 已配置的 MCP 工具缺失，或记录的 MCP 输入 schema 指纹与当前工具 schema 不一致
 - **THEN** 受影响的 capability SHALL 在本地映射完成复核和更新前保持不可用
 
 ### Requirement: 剪映草稿与源工程隔离
