@@ -15,6 +15,8 @@ git apply /path/to/dsh-remote-exec/integrations/superagent-worker-execution/supe
 
 剪映 `assets.list` 由新版 Windows Agent 提供。输入 `{}` 列出已配置素材根的一页，`directory` 使用相对目录，`offset` 使用上一页返回的 `nextOffset`。执行的是受限文件枚举，只返回目录或媒体相对路径和大小。`draft.create-preview` 继续生成可在剪映中预览的草稿。
 
+通过动态 MCP 网关时，Jianying Provider 暴露 `assets_list`、`assets_inspect`、`draft_validate`、`draft_create_preview` 和 `draft_status`。调用顺序是先列素材，再检查所选素材元数据，校验计划后创建预览。创建时提供稳定唯一的 `draftId`；如果调用超时，用 `draft_status` 查询，不要用同一 ID 重试创建。不要直接调用原始 `jy_build`，它只应由本机适配器接收经过路径限制的参数。元数据探测要求 Windows Agent 能运行 `ffprobe`。
+
 草稿计划必须使用 `main` 作为主时间线数组字段，不能写成 `main_track`。每个素材的 `id` 必须唯一，且只包含 ASCII 字母、数字、下划线或连字符。文件扩展名保留在 `path` 中，路径必须使用 `assets.list` 返回的相对路径。默认帧率为 30 fps。主轨片段需要连续，源起点、源终点、目标起点和目标终点都要落在帧边界上，`duration_us` 必须同时等于源区间和目标区间的长度。
 
 `assets.list` 不返回视频时长。不要根据文件大小或示例计划猜测片段时长。需要从可靠媒体元数据获得每个视频可用的起止时间，再按实际帧率生成时间轴。当前的 `invalid Jianying draft plan` 若由本地计划校验器返回，表示计划结构被拒绝，不能说明素材是否已导入剪映。

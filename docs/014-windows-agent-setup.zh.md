@@ -40,9 +40,11 @@ Windows Agent 使用通用 MCP stdio 网关。固定 Provider 将本机审核过
 %APPDATA%\dsh-windows-agent-desktop\mcp\jianying-edit-mcp\venv\Scripts\python.exe -m jianying_edit_mcp.mcp_server
 ```
 
-固定 adapter 只调用 MCP tool `jy_build`，并只公布素材列表和预览草稿 operation。启动时会校验固定的 tool schema 指纹。素材根目录、MCP 工作目录和剪映草稿目录分别配置，必须彼此分离。Agent 只在已配置素材目录内读取媒体，并在草稿目录创建新的加密预览草稿，不导出或覆盖已有工程。
+固定 adapter 在本机调用 MCP tool `jy_build`，并校验固定的 tool schema 指纹。素材根目录、MCP 工作目录和剪映草稿目录分别配置，必须彼此分离。Agent 只在已配置素材目录内读取媒体，并在草稿目录创建新的加密预览草稿，不导出或覆盖已有工程。
 
 Electron 的 Provider 卡片显示当前三个目录及启用状态。旧版 `jianying-draft-mcp` 安装器、Provider 配置入口和运行分支已经移除；读取旧版配置时会清除该旧 Provider 及其专属环境变量，不影响其他 Provider。剪映仍需在交互式桌面中运行，生成草稿后由用户在剪映里检查。
+
+Jianying Provider 会在设备 MCP 目录中发布经过本机适配的 `assets_list`、`assets_inspect`、`draft_validate`、`draft_create_preview` 和 `draft_status`。server ID 使用 Provider ID，例如 `jianying__assets_inspect`。云端只收到素材相对路径和媒体元数据；`jy_build`、Windows 绝对路径及目录参数都留在本机。元数据探测默认调用 PATH 中的 `ffprobe`；若未加入 PATH，可在 `jianyingEdit.ffprobePath` 配置其绝对路径。计划校验和草稿创建会检查源区间是否超过素材时长。状态记录保存在工作目录下的 `.dsh-jianying-status`，返回草稿 ID、项目名、状态和时间，不返回本机路径。
 
 ### 通用 MCP provider
 

@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
 import { RemoteHub } from '../src/cloud/hub.ts'
+import { McpApprovalCoordinator } from '../src/cloud/mcp-approval.ts'
+import { FeishuMcpApprovalGateway } from '../src/cloud/mcp-approval-feishu.ts'
 import type { McpGrant } from '../src/cloud/execution-policy.ts'
 import { CAPABILITY_SCHEMA_VERSION, environmentSummaryDigest } from '../src/shared/capabilities.ts'
 import { Events, Methods, PROTOCOL_VERSION, ProtocolFeatures, event, result } from '../src/shared/protocol.ts'
@@ -22,6 +24,15 @@ describe('optional MCP tools transport feature', () => {
     expect(hub.listDevices()[0]?.protocolVersion).toBe(PROTOCOL_VERSION)
     expect(hub.listDevices()[0]?.features).toEqual([])
     await expect(peer.call(Methods.McpToolsList, {})).rejects.toThrow('does not advertise MCP tools support')
+  })
+
+  it('keeps the configured Feishu environment approval provider when a Worker preset has no card config', async () => {
+    const { hub } = await connectPeer(7880, [ProtocolFeatures.McpToolsV1])
+    const configured = async () => undefined
+    const workerFallback = async () => undefined
+    hub.setEnvironmentApprovalProvider(configured, 10)
+    hub.setEnvironmentApprovalProvider(workerFallback, 0)
+    expect((hub as unknown as { environmentApprovalProvider: unknown }).environmentApprovalProvider).toBe(configured)
   })
 
   it('routes MCP requests only to a typed peer that advertised the feature', async () => {
@@ -87,8 +98,186 @@ describe('optional MCP tools transport feature', () => {
       invocationId: 'unapproved-call', deviceId: 'mcp-device-7874', taskId: 'task-mcp', sessionId: 'session-mcp',
       serverId: 'filesystem', toolName: 'filesystem__read', catalogVersion, schemaHash: toolSchemaHash,
       arguments: {}, timeoutMs: 1_000,
-    })).rejects.toThrow('requires ask approval')
+    })).rejects.toThrow('approval_unavailable: MCP tool requires ask approval')
     expect(forwarded).toBe(0)
+  })
+
+  it('forwards each approved Jianying invocation once to its bound device', async () => {
+    const { hub, socket } = await connectPeer(7879, [ProtocolFeatures.McpToolsV1])
+    const schemaHash = `sha256-${'8'.repeat(64)}`
+    const catalogVersion = `sha256-${'9'.repeat(64)}`
+    const tools = ['assets_inspect', 'draft_validate'].map(originalName => ({
+      name: `jianying__${originalName}`, serverId: 'jianying', originalName, schemaHash,
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    }))
+    const calls: string[] = []
+    socket.on('message', raw => {
+      const message = JSON.parse(String(raw)) as { id?: number; method?: string; params?: { toolName?: string } }
+      if (typeof message.id !== 'number') return
+      if (message.method === Methods.McpToolsList) {
+        socket.send(JSON.stringify(result(message.id, { catalogVersion, tools })))
+      } else if (message.method === Methods.McpToolCall) {
+        calls.push(message.params?.toolName ?? '')
+        socket.send(JSON.stringify(result(message.id, { ok: true })))
+      }
+    })
+
+    const gateway = new FeishuMcpApprovalGateway({ cli: 'unused-in-test', chatId: 'oc_test123',
+      approvers: ['ou_approver123'], ttlMs: 30_000 })
+    const state = gateway as unknown as {
+      consumerReady: boolean
+      coordinator: McpApprovalCoordinator
+      sendCard(approval: { requestId: string; actionNonce: string }, request: { toolName: string }): Promise<void>
+      handleEventLine(line: string): Promise<void>
+      updateCard(token: string, approval: unknown, actorId: string): Promise<void>
+    }
+    state.consumerReady = true
+    state.updateCard = async () => {}
+    hub.setMcpApprovalProvider(gateway.request)
+
+    try {
+      for (const originalName of ['assets_inspect', 'draft_validate']) {
+        let cardSent!: () => void
+        const sent = new Promise<void>(resolve => { cardSent = resolve })
+        let action!: { requestId: string; actionNonce: string }
+        state.sendCard = async approval => { action = approval; cardSent() }
+        const invocation = hub.invokeMcpTool({
+          invocationId: `approved-${originalName}`, deviceId: 'mcp-device-7879', taskId: 'task-mcp',
+          sessionId: 'session-mcp', serverId: 'jianying', toolName: `jianying__${originalName}`,
+          catalogVersion, schemaHash, arguments: {}, timeoutMs: 1_000,
+        })
+        await sent
+        await state.handleEventLine(JSON.stringify({
+          type: 'card.action.trigger', event_id: `event-${originalName}`, timestamp: String(Date.now()),
+          operator_id: 'ou_approver123', chat_id: 'oc_test123', action_tag: 'button', token: 'delay-token',
+          card_content: '{"schema":"2.0"}',
+          action_value: JSON.stringify({ requestId: action.requestId, nonce: action.actionNonce, decision: 'approve' }),
+        }))
+        await expect(invocation).resolves.toEqual({ ok: true })
+      }
+
+      let deniedCardSent!: () => void
+      const deniedSent = new Promise<void>(resolve => { deniedCardSent = resolve })
+      let deniedAction!: { requestId: string; actionNonce: string }
+      state.sendCard = async approval => { deniedAction = approval; deniedCardSent() }
+      const deniedInvocation = hub.invokeMcpTool({
+        invocationId: 'denied-assets-inspect', deviceId: 'mcp-device-7879', taskId: 'task-mcp',
+        sessionId: 'session-mcp', serverId: 'jianying', toolName: 'jianying__assets_inspect',
+        catalogVersion, schemaHash, arguments: {}, timeoutMs: 1_000,
+      })
+      const deniedResult = expect(deniedInvocation).rejects.toThrow('approval_denied: MCP tool approval was denied')
+      await deniedSent
+      await state.handleEventLine(JSON.stringify({
+        type: 'card.action.trigger', event_id: 'event-deny', timestamp: String(Date.now()),
+        operator_id: 'ou_approver123', chat_id: 'oc_test123', action_tag: 'button', token: 'delay-token',
+        card_content: '{"schema":"2.0"}',
+        action_value: JSON.stringify({ requestId: deniedAction.requestId, nonce: deniedAction.actionNonce, decision: 'deny' }),
+      }))
+      await deniedResult
+      expect(calls).toEqual(['jianying__assets_inspect', 'jianying__draft_validate'])
+    } finally {
+      await gateway.stop()
+    }
+  })
+
+  it('does not invoke a tool when its catalog changes during one-time approval', async () => {
+    const { hub, socket } = await connectPeer(7876, [ProtocolFeatures.McpToolsV1])
+    const schema = { type: 'object', properties: {}, additionalProperties: false }
+    const toolSchemaHash = `sha256-${'1'.repeat(64)}`
+    const catalogVersion = `sha256-${'2'.repeat(64)}`
+    let catalogReads = 0
+    let calls = 0
+    socket.on('message', raw => {
+      const message = JSON.parse(String(raw)) as { id?: number; method?: string }
+      if (typeof message.id !== 'number') return
+      if (message.method === Methods.McpToolsList) {
+        catalogReads += 1
+        socket.send(JSON.stringify(result(message.id, {
+          catalogVersion: catalogReads === 1 ? catalogVersion : `sha256-${'3'.repeat(64)}`,
+          tools: [{ name: 'jianying__assets_inspect', serverId: 'jianying', originalName: 'assets_inspect',
+            schemaHash: toolSchemaHash, inputSchema: schema }],
+        })))
+      } else if (message.method === Methods.McpToolCall) {
+        calls += 1
+        socket.send(JSON.stringify(result(message.id, { ok: true })))
+      }
+    })
+    hub.setMcpApprovalProvider(async (_request, mode, revision) => ({
+      version: 1, revision, decision: 'allowed-once', policy: mode, reference: 'test approval',
+    }))
+
+    await expect(hub.invokeMcpTool({
+      invocationId: 'catalog-changed-call', deviceId: 'mcp-device-7876', taskId: 'task-mcp', sessionId: 'session-mcp',
+      serverId: 'jianying', toolName: 'jianying__assets_inspect', catalogVersion, schemaHash: toolSchemaHash,
+      arguments: {}, timeoutMs: 1_000,
+    })).rejects.toThrow('approval_stale: MCP tool catalog changed while approval was pending')
+    expect(catalogReads).toBe(2)
+    expect(calls).toBe(0)
+  })
+
+  it('does not invoke the approved tool when arguments change while approval is pending', async () => {
+    const { hub, socket } = await connectPeer(7877, [ProtocolFeatures.McpToolsV1])
+    const toolSchemaHash = `sha256-${'4'.repeat(64)}`
+    const catalogVersion = `sha256-${'5'.repeat(64)}`
+    let calls = 0
+    socket.on('message', raw => {
+      const message = JSON.parse(String(raw)) as { id?: number; method?: string }
+      if (typeof message.id !== 'number') return
+      if (message.method === Methods.McpToolsList) {
+        socket.send(JSON.stringify(result(message.id, {
+          catalogVersion,
+          tools: [{ name: 'jianying__draft_validate', serverId: 'jianying', originalName: 'draft_validate',
+            schemaHash: toolSchemaHash, inputSchema: { type: 'object', properties: {}, additionalProperties: false } }],
+        })))
+      } else if (message.method === Methods.McpToolCall) {
+        calls += 1
+        socket.send(JSON.stringify(result(message.id, { ok: true })))
+      }
+    })
+    hub.setMcpApprovalProvider(async request => {
+      ;(request.arguments as Record<string, unknown>).path = 'D:\\other\\asset.mp4'
+      return { version: 1, revision: 0, decision: 'allowed-once', policy: 'ask', reference: 'test approval' }
+    })
+    const request = {
+      invocationId: 'arguments-changed-call', deviceId: 'mcp-device-7877', taskId: 'task-mcp', sessionId: 'session-mcp',
+      serverId: 'jianying', toolName: 'jianying__draft_validate', catalogVersion, schemaHash: toolSchemaHash,
+      arguments: { path: 'D:\\private\\asset.mp4' }, timeoutMs: 1_000,
+    }
+
+    await expect(hub.invokeMcpTool(request)).rejects.toThrow('approval_stale: MCP approval did not bind to the original invocation')
+    expect(calls).toBe(0)
+  })
+
+  it('does not invoke the tool when authorization revision changes while approval is pending', async () => {
+    const { hub, socket } = await connectPeer(7878, [ProtocolFeatures.McpToolsV1])
+    const toolSchemaHash = `sha256-${'6'.repeat(64)}`
+    const catalogVersion = `sha256-${'7'.repeat(64)}`
+    let calls = 0
+    socket.on('message', raw => {
+      const message = JSON.parse(String(raw)) as { id?: number; method?: string }
+      if (typeof message.id !== 'number') return
+      if (message.method === Methods.McpToolsList) {
+        socket.send(JSON.stringify(result(message.id, {
+          catalogVersion,
+          tools: [{ name: 'jianying__assets_inspect', serverId: 'jianying', originalName: 'assets_inspect',
+            schemaHash: toolSchemaHash, inputSchema: { type: 'object', properties: {}, additionalProperties: false } }],
+        })))
+      } else if (message.method === Methods.McpToolCall) {
+        calls += 1
+        socket.send(JSON.stringify(result(message.id, { ok: true })))
+      }
+    })
+    hub.setMcpApprovalProvider(async (_request, mode, revision) => {
+      hub.updateAuthorization(revision, [], [], [])
+      return { version: 1, revision, decision: 'allowed-once', policy: mode, reference: 'test approval' }
+    })
+
+    await expect(hub.invokeMcpTool({
+      invocationId: 'authorization-revision-changed-call', deviceId: 'mcp-device-7878', taskId: 'task-mcp', sessionId: 'session-mcp',
+      serverId: 'jianying', toolName: 'jianying__assets_inspect', catalogVersion, schemaHash: toolSchemaHash,
+      arguments: {}, timeoutMs: 1_000,
+    })).rejects.toThrow('approval_stale: authorization changed while MCP approval was pending')
+    expect(calls).toBe(0)
   })
 
   it('forwards cancellation to the original device and does not replay the call', async () => {

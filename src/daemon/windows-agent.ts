@@ -8,8 +8,8 @@ import WebSocket from 'ws'
 import { CapabilityRegistry, type LocalCapabilityDefinition, type LocalCapabilityProvider } from './capability-registry.ts'
 import { McpStdioClient, type McpStdioConfig } from './mcp-stdio.ts'
 import { createMcpGatewayProvider, validateMcpGatewayOperationConfig, type McpGatewayCapabilityConfig, type McpGatewayOperationConfig } from './mcp-gateway.ts'
-import { createJianyingEditProvider, type JianyingEditAdapterConfig } from './jianying-edit-adapter.ts'
-import { McpDeviceAggregator } from './mcp-aggregator.ts'
+import { createJianyingEditProvider, createJianyingMcpToolsClient, JIAN_YING_SAFE_TOOL_NAMES, type JianyingEditAdapterConfig } from './jianying-edit-adapter.ts'
+import { McpDeviceAggregator, type McpServerToolsClient } from './mcp-aggregator.ts'
 import { CAPABILITY_SCHEMA_VERSION, type CapabilityInputKind, type CapabilityOutputKind, type EnvironmentSummary, type OperationDescriptor } from '../shared/capabilities.ts'
 import { environmentSummaryDigest } from '../shared/capabilities.ts'
 import { normalizeJsonSchema } from '../shared/json-schema.ts'
@@ -111,7 +111,7 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
   if (process.platform !== 'win32') throw new Error('Windows Agent can run only on Windows')
   const registry = new CapabilityRegistry()
   const mcpClients = new Map<string, McpStdioClient>()
-  const aggregatorServers: Array<{ id: string; enabled: boolean; allowedTools: readonly string[]; client: McpStdioClient }> = []
+  const aggregatorServers: Array<{ id: string; enabled: boolean; allowedTools: readonly string[]; client: McpServerToolsClient }> = []
   registry.register(createWindowsLocalProvider())
   for (const configuredProvider of config.providers) {
     if (configuredProvider.enabled === false) continue
@@ -125,10 +125,15 @@ export async function startWindowsAgent(config: WindowsAgentConfig): Promise<() 
     if (provider.jianyingEdit === undefined && provider.capabilities.length === 0 && (provider.exposedTools?.length ?? 0) === 0) continue
     const client = new McpStdioClient(provider.mcp)
     mcpClients.set(provider.id, client)
-    if ((provider.exposedTools?.length ?? 0) > 0) {
+    const probeDesktop = async (): Promise<boolean> => await probeInteractiveDesktop() === 'ready'
+    if (provider.jianyingEdit !== undefined) {
+      aggregatorServers.push({
+        id: provider.id, enabled: true, allowedTools: JIAN_YING_SAFE_TOOL_NAMES,
+        client: createJianyingMcpToolsClient(client, provider.jianyingEdit, probeDesktop),
+      })
+    } else if ((provider.exposedTools?.length ?? 0) > 0) {
       aggregatorServers.push({ id: provider.id, enabled: true, allowedTools: provider.exposedTools!, client })
     }
-    const probeDesktop = async (): Promise<boolean> => await probeInteractiveDesktop() === 'ready'
     if (provider.jianyingEdit !== undefined) {
       registry.register(createJianyingEditProvider(provider.id, client, provider.jianyingEdit, probeDesktop))
     } else if (provider.capabilities.length > 0) {
@@ -438,6 +443,7 @@ function readProviderConfig(value: unknown, index: number): WindowsProviderConfi
     }
     if (value.adapter === 'jianying-edit-mcp' && isRecord(value.jianyingEdit)) {
       const adapter = value.jianyingEdit
+      if (exposedTools.length > 0) throw new TypeError(`raw Jianying MCP tools cannot be exposed beside the path-safe adapter for ${value.id}`)
       if (typeof adapter.assetRoot !== 'string' || typeof adapter.workspaceRoot !== 'string'
         || typeof adapter.draftRoot !== 'string' || !isRecord(adapter.toolSchemaHashes)) {
         throw new TypeError(`invalid Jianying edit adapter roots or schema fingerprints for ${value.id}`)
@@ -453,7 +459,13 @@ function readProviderConfig(value: unknown, index: number): WindowsProviderConfi
       if (typeof buildTool !== 'string' || !/^sha256-[a-f0-9]{64}$/.test(buildTool)) {
         throw new TypeError(`Jianying edit MCP schema fingerprints must be reviewed for ${value.id}`)
       }
-      jianyingEdit = { assetRoot, workspaceRoot, draftRoot, buildToolSchemaHash: buildTool }
+      if (adapter.ffprobePath !== undefined && (typeof adapter.ffprobePath !== 'string' || !isAbsolute(adapter.ffprobePath))) {
+        throw new TypeError(`Jianying ffprobePath must be absolute for ${value.id}`)
+      }
+      jianyingEdit = {
+        assetRoot, workspaceRoot, draftRoot, buildToolSchemaHash: buildTool,
+        ...(typeof adapter.ffprobePath === 'string' ? { ffprobePath: adapter.ffprobePath } : {}),
+      }
     } else {
       throw new TypeError(`invalid fixed Windows adapter configuration for ${value.id}`)
     }
