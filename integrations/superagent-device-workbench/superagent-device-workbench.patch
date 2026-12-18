@@ -124,49 +124,38 @@ index 13c0115..038d81e 100644
        executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
      'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),
 diff --git a/src/app/runtime.ts b/src/app/runtime.ts
-index a8cfe52..2b06317 100644
+index a8cfe52..cd29f41 100644
 --- a/src/app/runtime.ts
 +++ b/src/app/runtime.ts
-@@ -20,7 +20,9 @@ import { Commands } from '../infra/commands.ts'
+@@ -20,7 +20,8 @@ import { Commands } from '../infra/commands.ts'
  import type { Deployment, Machine } from '../deployment.ts'
  import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
  import type { SetupProblem } from '../setup.ts'
 -import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
-+import type { ExecutionCapabilityManifestView, ExecutionCapabilitySummary, ExecutionDevicesView, ExecutionDeviceStatus }
-+  from './execution-devices.ts'
++import type { ExecutionCapabilityManifestView, ExecutionCapabilitySummary, ExecutionDevicesView, ExecutionDeviceStatus } from './execution-devices.ts'
 +import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
  import { ticketCard } from './cards.ts'
  import { MasterAssessor } from './assessment.ts'
  import { KV } from '../kv.ts'
-@@ -48,7 +50,7 @@ import { mainTools, type MainToolsHost } from './tools/main.ts'
+@@ -46,6 +47,7 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
+ import type { ResourceHost } from './resources.ts'
+ import { mainTools, type MainToolsHost } from './tools/main.ts'
  import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
++import { workerExecutionTools } from './tools/worker-execution.ts'
  
  // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
--declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
-+declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost & { executionDeviceId(sessionId: string): string | undefined } } }
- const now = (): string => new Date().toISOString()
- 
- /**
-@@ -74,6 +76,145 @@ export class Runtime extends Service implements SourceHost {
+ declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
+@@ -74,6 +76,128 @@ export class Runtime extends Service implements SourceHost {
    private readonly board = new HealthBoard()
    private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
    readonly masterId: string
 +  private readonly hostContext: Context
-+  /** The trusted shell runtime resolves this from the durable Ticket, never from model-controlled shell arguments. */
++  /** Unbound workers can still discover typed devices without a Shell target. */
 +  executionDeviceId(sessionId: string): string | undefined {
 +    const ticketId = ticketOfSession(sessionId)
 +    return ticketId ? this.store.tickets.get(ticketId)?.execution?.deviceId : undefined
 +  }
-+  /** Safe inventory from the dsh-remote-exec Hub, when that optional infrastructure is loaded. */
-+  executionDevices(): readonly import('./tools/main.ts').ExecutionDevice[] {
-+    try {
-+      const context = this.hostContext as unknown as { remoteExecHub?: { listDevices?: () => import('./tools/main.ts').ExecutionDevice[] }; get?: (name: string) => unknown }
-+      const service = context.remoteExecHub ?? context.get?.('remoteExecHub') as typeof context.remoteExecHub
-+      return service?.listDevices?.() ?? []
-+    } catch { return [] }
-+  }
-+  /** Safe status snapshot for the management panel; never forwards Hub credentials or raw peer objects. */
-+  executionDeviceStatuses(): ExecutionDevicesView {
++  executionDevices(): ExecutionDevicesView {
 +    const observedAt = new Date().toISOString()
 +    const context = this.hostContext as unknown as {
 +      remoteExecHub?: { listDeviceStatuses?: () => unknown; listDevices?: () => unknown; listCapabilities?: (deviceId?: string) => unknown }
@@ -282,18 +271,10 @@ index a8cfe52..2b06317 100644
 +        ? { reason: manifest.reason } : {}),
 +    }
 +  }
-+  /** Resolves the Router's choice against the live eligible inventory. False means ambiguous, null means stale or ineligible. */
-+  executionDevice(requested?: string): string | null | false | undefined {
-+    const eligible = this.executionDevices().filter(device => device.hostRole === 'shell'
-+      && device.sandbox?.mode === 'bubblewrap' && device.sandbox.available === true)
-+    if (requested !== undefined) return eligible.some(device => device.id === requested) ? requested : null
-+    if (eligible.length > 1) return false
-+    return eligible[0]?.id
-+  }
    private readonly sourceLinks = new TextCache(200_000)
    private readonly stopped = new AbortController()
    private readonly disposers: (() => void)[] = []
-@@ -86,6 +227,7 @@ export class Runtime extends Service implements SourceHost {
+@@ -86,6 +210,7 @@ export class Runtime extends Service implements SourceHost {
    private quiet = 0
    constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
      super(ctx, 'orchestrator')
@@ -301,32 +282,37 @@ index a8cfe52..2b06317 100644
      const runtime = this
      // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
      mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
-@@ -130,6 +272,7 @@ export class Runtime extends Service implements SourceHost {
-         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
-       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
-         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
-+        executionDevice: requested => this.executionDevice(requested),
-         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
-       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
-       const { assessor, executor } = this
-@@ -160,6 +303,8 @@ export class Runtime extends Service implements SourceHost {
-         get deployment() { return setup.deployment }, configured: () => setup.configured(),
-         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
-+        executionDevices: () => this.executionDevices(),
-+        executionDevice: requested => this.executionDevice(requested),
-         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
-         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
-         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
-@@ -219,7 +364,10 @@ export class Runtime extends Service implements SourceHost {
-   private httpHost(): HttpHost {
+@@ -121,7 +246,22 @@ export class Runtime extends Service implements SourceHost {
+       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
+         lifetime: this.lifetime,
+         closing: () => this.closing(), environment,
+-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
++        tools: (agent, ticket) => ticket ? [
++          ...executorTools(this.toolHost, ticket),
++          ...workerExecutionTools({
++            taskId: ticket.id,
++            sessionId: agent.id,
++            boundShellDeviceId: () => this.executionDeviceId(agent.id),
++            getHub: () => {
++              const context = this.hostContext as unknown as { remoteExecHub?: unknown; get?: (name: string) => unknown }
++              return context?.remoteExecHub ?? context?.get?.('remoteExecHub')
++            },
++            isLive: () => {
++              const current = store.tickets.get(ticket.id)
++              return current !== undefined && !current.ended
++            },
++          }),
++        ] : mainTools(this.toolHost, agent) })
+       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
+       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
+         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
+@@ -220,6 +360,9 @@ export class Runtime extends Service implements SourceHost {
      const runtime = this
      const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
--    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
-+    return { store, sources, prompts, sessions, settings, engine, executor, health, executionDevices: () => runtime.executionDeviceStatuses(),
+     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
++      executionDevices: () => runtime.executionDevices(),
 +      executionCapabilityManifest: (deviceId, provider, capability, snapshotId) =>
 +        runtime.executionCapabilityManifest(deviceId, provider, capability, snapshotId),
-+      machine, masterId, ready, sourceLinks,
        get deployment() { return setup.deployment },
        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
        configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
@@ -363,20 +349,16 @@ index 3263005..37de866 100644
          deploymentForm={deploymentForm} /> : waiting
      }
 diff --git a/src/client/client.css b/src/client/client.css
-index 7a1bf77..7aecc64 100644
+index 7a1bf77..e1b9c43 100644
 --- a/src/client/client.css
 +++ b/src/client/client.css
-@@ -338,6 +338,61 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
+@@ -338,6 +338,52 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
  .dt-row-meta.dt-line { flex-wrap: nowrap; }
  .dt-line-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
  .dt-error-text { color: var(--dsw-alias-state-error-primary); }
 +.dt-device-summary { justify-content: space-between; margin: 12px 0; }
-+.dt-device-table-wrap { max-width: 100%; overflow-x: auto; }
-+.dt-device-table { min-width: 720px; }
 +.dt-device-name { display: block; color: var(--dsw-alias-label-primary); font-weight: 500; }
 +.dt-device-secondary { display: block; margin-top: 2px; color: var(--dsw-alias-label-caption); font-size: 11px; line-height: 16px; }
-+.dt-device-table .dt-tag { white-space: normal; }
-+.dt-device-layout { display: grid; grid-template-columns: minmax(220px, .8fr) minmax(0, 1.5fr); align-items: start; gap: 16px; margin-top: 12px; }
 +.dt-device-workbench { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 1.2fr); align-items: start; gap: 16px; margin-top: 12px; }
 +.dt-device-column { min-width: 0; }
 +.dt-device-column-title { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 8px; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 20px; font-weight: 600; }
@@ -405,20 +387,15 @@ index 7a1bf77..7aecc64 100644
 +.dt-capability-operation-details { display: grid; grid-template-columns: minmax(90px, .6fr) minmax(0, 1.4fr); gap: 6px 12px; margin: 0; padding: 4px 4px 12px; font-size: 12px; line-height: 18px; }
 +.dt-capability-operation-details dt { color: var(--dsw-alias-label-caption); }
 +.dt-capability-operation-details dd { min-width: 0; margin: 0; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
-+.dt-device-detail { min-width: 0; padding: 18px; border: .5px solid var(--dsw-alias-border-l2); border-radius: 12px; background: var(--dsw-alias-bg-layer-1, transparent); }
 +.dt-device-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding-bottom: 16px; border-bottom: .5px solid var(--dsw-alias-border-l2); }
 +.dt-capability-detail-head { margin-top: 18px; padding-top: 16px; border-top: .5px solid var(--dsw-alias-border-l2); }
 +.dt-device-detail-copy { min-width: 0; }
-+.dt-device-detail h3 { margin: 0; color: var(--dsw-alias-label-primary); font-size: 16px; font-weight: 600; }
-+.dt-device-detail-tags { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
++.dt-device-detail-copy h3 { margin: 0; color: var(--dsw-alias-label-primary); font-size: 16px; font-weight: 600; }
 +.dt-device-details { display: grid; grid-template-columns: minmax(110px, .7fr) minmax(0, 1.3fr); gap: 12px 18px; margin: 16px 0 0; font-size: 13px; line-height: 20px; }
 +.dt-device-details dt { color: var(--dsw-alias-label-caption); }
 +.dt-device-details dd { min-width: 0; margin: 0; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
-+.dt-device-detail-note { margin: 18px 0 0; color: var(--dsw-alias-label-caption); font-size: 12px; line-height: 18px; }
 +@media (max-width: 680px) {
-+  .dt-device-layout { grid-template-columns: 1fr; }
 +  .dt-device-detail-head { flex-direction: column; }
-+  .dt-device-detail-tags { justify-content: flex-start; }
 +}
 +@container (max-width: 640px) {
 +  .dt-device-workbench { grid-template-columns: 1fr; }
@@ -430,10 +407,10 @@ index 7a1bf77..7aecc64 100644
  .dt-stage[data-state='warning'] { color: var(--dsw-alias-state-warn-primary); }
 diff --git a/src/client/devices.tsx b/src/client/devices.tsx
 new file mode 100644
-index 0000000..1b16466
+index 0000000..d2bdb7d
 --- /dev/null
 +++ b/src/client/devices.tsx
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,197 @@
 +/** Read-only workbench for execution devices and their declared capabilities. */
 +import { useEffect, useState } from 'react'
 +import type { CapabilityOperationView, ExecutionCapabilitySummary, ExecutionDeviceStatus } from '../app/execution-devices.ts'
@@ -575,24 +552,6 @@ index 0000000..1b16466
 +                <span className="dt-device-secondary">{stateOf(item)} · {sandboxText(item)}</span>
 +              </span>
 +              <Tag tone={stateTone(item.state)}>{stateText(item.state)}</Tag>
-+            </button>)}
-+          </div>
-+        </section>
-+        <section className="dt-device-column" aria-label={t('capabilitiesTitle')}>
-+          <h3 className="dt-device-column-title">{t('capabilitiesTitle')} <span>{capabilities.length}</span></h3>
-+          {selected && !isOnline(selected.state) && <Hint>{t('capabilityOffline')}</Hint>}
-+          {selected && isOnline(selected.state) && !selected.protocolReady && <Hint>{t('capabilityHandshake')}</Hint>}
-+          {selected && isOnline(selected.state) && selected.protocolReady && capabilities.length === 0 &&
-+            <Hint>{t(selected.hostRole === 'shell' ? 'capabilityNoneShell' : 'capabilityNone')}</Hint>}
-+          <div className="dt-capability-list">
-+            {capabilities.map(item => <button key={capabilityKey(item)} type="button" className="dt-capability-option"
-+              aria-pressed={capabilityKey(currentCapability ?? item) === capabilityKey(item)} onClick={() => selectCapability(item)}>
-+              <span className="dt-device-option-copy">
-+                <strong className="dt-device-name">{item.capability}</strong>
-+                <span className="dt-device-secondary dt-mono">{item.provider}</span>
-+                <span className="dt-device-secondary">v{item.version} · {t('capabilityOperationCount', { count: item.operations.length })}</span>
-+              </span>
-+              <Tag tone={stateTone(item.status)}>{capabilityText(item.status)}</Tag>
 +            </button>)}
 +          </div>
 +        </section>
@@ -746,3 +705,43 @@ index d81d0d4..99f4738 100644
    // Overview
    sourceError: ['{source} 来源异常', '{source} Source failing'],
    needsYouNone: ['没有待处理的工单。', 'No pending Tickets.'],
+diff --git a/src/client/route.ts b/src/client/route.ts
+index 61413b6..80f3cd9 100644
+--- a/src/client/route.ts
++++ b/src/client/route.ts
+@@ -4,11 +4,11 @@ import type { SetupPlace } from '../setup.ts'
+ import { DECISION_FILTERS, type DecisionFilter } from './api.ts'
+ import type { T } from './text.ts'
+ 
+-export const TABS = ['overview', 'source', 'trigger', 'eval', 'execution', 'settings'] as const
++export const TABS = ['overview', 'source', 'trigger', 'eval', 'execution', 'devices', 'settings'] as const
+ export type Tab = typeof TABS[number]
+ export const SETTINGS_GROUPS = ['source', 'eval', 'execution', 'prompts', 'deployment'] as const
+ export type SettingsGroup = typeof SETTINGS_GROUPS[number]
+-export type Route = { page: 'overview' | 'source'; id?: undefined; query?: undefined }
++export type Route = { page: 'overview' | 'source' | 'devices'; id?: undefined; query?: undefined }
+   | { page: 'trigger'; id?: undefined; query?: { filter?: ThreadFilter } }
+   | { page: 'trigger'; id: string; query?: { trigger?: string } }
+   | { page: 'eval'; id?: undefined; query?: { filter?: DecisionFilter; window?: '24h' } }
+@@ -34,7 +34,7 @@ export function parseRoute(value: unknown): Route | undefined {
+   const text = (name: string) => typeof query?.[name] === 'string' ? query[name] as string : undefined
+   const record = typeof id === 'string' && id ? id : undefined
+   switch (page) {
+-    case 'overview': case 'source': return { page }
++    case 'overview': case 'source': case 'devices': return { page }
+     case 'trigger': return record ? { page, id: record, query: compact({ trigger: text('trigger') }) }
+       : { page, query: compact({ filter: pick(THREAD_FILTERS, query?.filter) }) }
+     case 'eval': return { page, query: compact({ filter: pick(DECISION_FILTERS, query?.filter),
+diff --git a/tests/fixtures/panel-server.ts b/tests/fixtures/panel-server.ts
+index 513d91a..18bd901 100644
+--- a/tests/fixtures/panel-server.ts
++++ b/tests/fixtures/panel-server.ts
+@@ -292,6 +292,8 @@ const SourceSave = z.object({ enabled: z.boolean(), config: z.unknown() })
+ 
+ const ROUTES: { [K in keyof Api]: Route<K> } = {
+   'GET state': { answer: stateView },
++  'GET devices': { answer: () => ({ available: false, complete: false, observedAt: new Date().toISOString(), items: [] }) },
++  'GET devices/:id/capabilities/:provider/:capability': { query: ['snapshotId'], answer: ({ params, query }) => ({ provider: params.provider, capability: params.capability, version: '1.0', snapshotId: query.snapshotId ?? '', status: 'ready', operations: [], updatedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() }) },
+   'GET overview': { answer: overviewView },
+   'GET search': { query: ['q'], answer: async ({ query }) => {
+     const q = query.q ?? ''
