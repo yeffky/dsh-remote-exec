@@ -67,12 +67,24 @@ function handle(channel, callback) {
 }
 
 function safeDisplayError(error) {
-  const message = error instanceof Error ? error.message : '本机操作失败'
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '本机操作失败'
   return message
     .replace(/(?:[A-Za-z]:[\\/]|\\\\[^\s]+|\/(?:home|root|Users)\/)[^\s]*/g, '[本机路径]')
     .replace(/((?:token|secret|password|credential|api[_-]?key|authorization)\s*[:=]\s*)[^\s,;]+/gi, '$1[已隐藏]')
     .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [已隐藏]')
     .replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 400)
+}
+
+function appendAgentLog(message) {
+  try {
+    writeFileSync(logPath, `${new Date().toISOString()} ${safeDisplayError(message)}\n`, {
+      encoding: 'utf8', flag: 'a', mode: 0o600,
+    })
+  } catch { /* Keep diagnostics local and never disrupt startup reporting. */ }
+}
+
+function appendStartupError(error) {
+  appendAgentLog(`desktop Agent start failed ${safeDisplayError(error)}`)
 }
 
 function publishStatus() {
@@ -473,18 +485,25 @@ function syncLoginStartup(enabled) {
 
 async function startAgent(configurationOverride) {
   if (agentStop !== undefined) return getPublicState()
+  appendAgentLog('desktop Agent start requested')
   const stored = configurationOverride ?? readSettings()
   const profile = stored.profile
   const token = stored.token
   if ((!profile.endpoint && !profile.ssh.agent.enabled) || !profile.deviceId || token === undefined) {
-    throw new Error('请先填写并保存 Hub endpoint（或启用 Agent SSH 隧道）、device ID 和 token')
+    const error = new Error('请先填写并保存 Hub endpoint（或启用 Agent SSH 隧道）、device ID 和 token')
+    appendStartupError(error)
+    throw error
   }
   try {
     if (profile.ssh.agent.enabled) await startTunnel('agent')
     const { startWindowsAgent, validateWindowsAgentConfig } = await getAgentModule()
     const config = validateWindowsAgentConfig({
       ...buildAgentConfig(profile, token, stored.providerEnv),
-      onStatus: status => { runtimeStatus = status; publishStatus() },
+      onStatus: status => {
+        runtimeStatus = status
+        appendAgentLog(`desktop Agent status ${status.state}${status.reason ? ` ${status.reason}` : ''}`)
+        publishStatus()
+      },
       onCapabilities: summary => { latestCapabilities = summary; publishStatus() },
     }, settingsPath)
     agentStop = await startWindowsAgent(config)
@@ -493,6 +512,7 @@ async function startAgent(configurationOverride) {
     return getPublicState()
   } catch (error) {
     if (agentStop === undefined) await stopTunnel('agent')
+    appendStartupError(error)
     throw error
   }
 }
@@ -898,7 +918,7 @@ if (login) {
       if (activeProfile.startAtLogin || process.argv.includes('--start-agent')) {
         void startAgent().catch(error => {
           runtimeStatus = { state: 'error', updatedAt: new Date().toISOString(), reason: 'startup-failed' }
-          writeFileSync(logPath, `${new Date().toISOString()} desktop startup failed [details hidden]\n`, { encoding: 'utf8', flag: 'a', mode: 0o600 })
+          writeFileSync(logPath, `${new Date().toISOString()} desktop startup failed ${safeDisplayError(error)}\n`, { encoding: 'utf8', flag: 'a', mode: 0o600 })
           publishStatus()
         })
         if (activeProfile.ssh.web.enabled) void startTunnel('web').catch(() => {})

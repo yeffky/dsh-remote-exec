@@ -36,7 +36,7 @@ $runner = @"
 Set shell = CreateObject("WScript.Shell")
 shell.CurrentDirectory = "$($packageRoot.Replace('"', '""'))"
 shell.Environment("PROCESS")("SESSIONNAME") = "interactive-user"
-WScript.Quit shell.Run """$nodePath"" ""$entryPath"" --config ""$resolvedConfig""", 0, True
+WScript.Quit shell.Run("""$nodePath"" ""$entryPath"" --config ""$resolvedConfig""", 0, True)
 "@
 Set-Content -LiteralPath $runnerPath -Value $runner -Encoding ASCII
 
