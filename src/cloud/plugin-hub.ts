@@ -19,6 +19,7 @@ import type { EnvironmentInvocationRequest } from './hub.ts'
 import type { CreateDeliveryInput, DeliveryRecord } from './delivery-store.ts'
 import type { EnvironmentProgressParams, EnvironmentResultParams, JsonValue, McpToolsListResult } from '../shared/protocol.ts'
 import { AuditJournal } from './audit-journal.ts'
+import type { McpApprovalRecordView } from './mcp-approval-feishu.ts'
 
 export const Config: ReturnType<typeof z.object> = z.object({
   port: z.number().default(7777).description('WebSocket 监听端口；端侧 daemon 主动连接此处。'),
@@ -124,6 +125,7 @@ export const inject: string[] = []
  */
 export class RemoteExecHub extends Service<never> {
   readonly hub: RemoteHub
+  private mcpApprovalReader?: () => McpApprovalRecordView[]
 
   constructor(ctx: Context, config: ConfigType) {
     super(ctx, 'remoteExecHub')
@@ -208,6 +210,10 @@ export class RemoteExecHub extends Service<never> {
   listCapabilities(deviceId?: string): ExecutionCapabilityStatus[] {
     return this.hub.listCapabilities(deviceId)
   }
+
+  /** Read redacted MCP approval history. The one-time nonce and call fingerprint never leave the gateway. */
+  setMcpApprovalReader(reader: (() => McpApprovalRecordView[]) | undefined): void { this.mcpApprovalReader = reader }
+  listMcpApprovals(): McpApprovalRecordView[] { return this.mcpApprovalReader?.() ?? [] }
 
   /** Read execution routes without probing a daemon with a command. */
   workerExecutionInventory(boundShellDeviceId?: string) {

@@ -27,6 +27,7 @@ import {
 } from '../shared/capabilities.ts'
 import { DeliveryStore, type CreateDeliveryInput, type DeliveryRecord } from './delivery-store.ts'
 import { UnifiedPushAdapter } from './unifiedpush.ts'
+import { fingerprintMcpInvocation, McpApprovalError } from './mcp-approval.ts'
 import {
   decideEnvironmentAuthorization,
   decideMcpAuthorization,
@@ -744,6 +745,13 @@ export interface McpToolInvocationRequest {
   readonly schemaHash: string
   readonly arguments: Readonly<Record<string, import('../shared/protocol.ts').JsonValue>>
   readonly timeoutMs: number
+  /** Present when this one-time approval is for a typed device capability operation. */
+  readonly approvalContext?: {
+    readonly kind: 'environment-operation'
+    readonly provider: string
+    readonly capability: string
+    readonly operation: string
+  }
 }
 
 export type McpApprovalProvider = (request: McpToolInvocationRequest, mode: 'delegate' | 'ask', revision: number) =>
@@ -947,6 +955,7 @@ export class RemoteHub {
 
   private readonly onEnvironmentAudit: RemoteHubOptions['onEnvironmentAudit']
   private environmentApprovalProvider: EnvironmentApprovalProvider | undefined
+  private environmentApprovalProviderPriority = Number.NEGATIVE_INFINITY
 
   /** Create an explicitly targeted artifact delivery under a current always-allow mobile grant. */
   createDelivery(input: Omit<CreateDeliveryInput, 'authorization'> & { readonly provider: string; readonly capability: string }): DeliveryRecord {
@@ -1379,9 +1388,10 @@ export class RemoteHub {
     }
     if (policy.kind === 'review' && this.mcpApprovalProvider === undefined) {
       audit('review', `MCP tool requires ${policy.mode} approval`)
-      throw new Error(`MCP tool requires ${policy.mode} approval`)
+      throw new McpApprovalError('approval_unavailable', `MCP tool requires ${policy.mode} approval`)
     }
     const decisionRevision = this.authorizationRevision
+    const approvedFingerprint = fingerprintMcpInvocation(request, decisionRevision)
     let authorization: EnvironmentInvokeParams['authorization'] | undefined
     try {
       authorization = policy.kind === 'granted'
@@ -1390,16 +1400,39 @@ export class RemoteHub {
     } catch (error) {
       audit('review', 'MCP tool approval failed', undefined,
         options.signal?.aborted ? 'cancelled' : 'failed')
-      throw error
+      if (options.signal?.aborted) throw options.signal.reason ?? error
+      if (error instanceof McpApprovalError) throw error
+      throw new McpApprovalError('approval_unavailable', 'MCP approval provider failed', { cause: error })
     }
     if (authorization === undefined) {
       audit('review', 'MCP tool approval was not granted')
-      throw new Error('MCP tool approval was not granted')
+      throw new McpApprovalError('approval_denied', 'MCP tool approval was not granted')
     }
     options.signal?.throwIfAborted()
     if (authorization.revision !== decisionRevision || this.authorizationRevision !== decisionRevision) {
       audit('denied', 'authorization changed while MCP approval was pending')
-      throw new Error('authorization changed while MCP approval was pending')
+      throw new McpApprovalError('approval_stale', 'authorization changed while MCP approval was pending')
+    }
+    if (policy.kind === 'review') {
+      if (authorization.decision !== 'allowed-once'
+        || fingerprintMcpInvocation(request, decisionRevision) !== approvedFingerprint) {
+        audit('denied', 'MCP approval did not bind to the original invocation')
+        throw new McpApprovalError('approval_stale', 'MCP approval did not bind to the original invocation')
+      }
+      let currentCatalog: McpToolsListResult
+      try {
+        currentCatalog = await this.listMcpTools(request.deviceId, options.signal)
+      } catch (error) {
+        audit('denied', 'MCP catalog revalidation failed after approval', undefined,
+          options.signal?.aborted ? 'cancelled' : 'failed')
+        throw new McpApprovalError('approval_stale', 'MCP catalog could not be revalidated after approval', { cause: error })
+      }
+      const currentTool = currentCatalog.tools.find(entry => entry.name === request.toolName
+        && entry.serverId === request.serverId && entry.schemaHash === request.schemaHash)
+      if (currentCatalog.catalogVersion !== request.catalogVersion || currentTool === undefined) {
+        audit('denied', 'MCP catalog changed while approval was pending')
+        throw new McpApprovalError('approval_stale', 'MCP tool catalog changed while approval was pending')
+      }
     }
     audit('granted', undefined, policy.kind === 'granted' ? policy.grantId : undefined)
     const wire: McpToolCallParams = {
@@ -1609,8 +1642,11 @@ export class RemoteHub {
   }
 
   /** Install the DSH approval adapter for delegate and one-time user decisions. */
-  setEnvironmentApprovalProvider(provider: EnvironmentApprovalProvider): void {
+  setEnvironmentApprovalProvider(provider: EnvironmentApprovalProvider, priority = 0): void {
+    if (!Number.isFinite(priority)) throw new TypeError('environment approval provider priority must be finite')
+    if (priority < this.environmentApprovalProviderPriority) return
     this.environmentApprovalProvider = provider
+    this.environmentApprovalProviderPriority = priority
   }
 
   setMcpApprovalProvider(provider: McpApprovalProvider): void {

@@ -1,0 +1,81 @@
+diff --git a/src/app/mcp-approvals.ts b/src/app/mcp-approvals.ts
+--- a/src/app/mcp-approvals.ts
++++ b/src/app/mcp-approvals.ts
+@@ -22,8 +22,16 @@
+   readonly timeline: readonly McpApprovalEventView[]
+ }
+-
++
++export interface McpApprovalCallbackView {
++  readonly at: number
++  readonly requestId?: string
++  readonly outcome: 'accepted' | 'ignored'
++  readonly reason: string
++}
++
+ export interface McpApprovalsView {
+   readonly available: boolean
+   readonly observedAt: string
+   readonly items: readonly McpApprovalItemView[]
++  readonly lastCallback?: McpApprovalCallbackView
+ }
+diff --git a/src/app/runtime.ts b/src/app/runtime.ts
+--- a/src/app/runtime.ts
++++ b/src/app/runtime.ts
+@@ -168,6 +168,23 @@
+     try {
+       const raw = read.call(service)
+       if (!Array.isArray(raw)) return { available: true, observedAt, items: [] }
++      const callbacks: Record<string, unknown>[] = []
++      for (const value of raw) {
++        if (!value || typeof value !== 'object') continue
++        const callback = (value as Record<string, unknown>).lastCallback
++        if (callback && typeof callback === 'object') callbacks.push(callback as Record<string, unknown>)
++      }
++      const callback = callbacks
++        .filter(row => Number.isSafeInteger(row.at)
++          && (row.outcome === 'accepted' || row.outcome === 'ignored')
++          && typeof row.reason === 'string' && /^[a-z0-9._:-]{1,160}$/i.test(row.reason))
++        .sort((a, b) => (b.at as number) - (a.at as number))[0]
++      const lastCallback = callback ? {
++        at: callback.at as number,
++        ...(typeof callback.requestId === 'string' && /^[0-9a-f-]{36}$/i.test(callback.requestId) ? { requestId: callback.requestId } : {}),
++        outcome: callback.outcome as 'accepted' | 'ignored',
++        reason: (callback.reason as string).slice(0, 160),
++      } : undefined
+       const states = ['pending', 'approved', 'denied', 'expired', 'delivery_failed', 'invalidated']
+       const eventTypes = ['created', 'approved', 'denied', 'expired', 'delivery_failed', 'invalidated']
+       const items: McpApprovalItemView[] = raw.flatMap(value => {
+@@ -194,7 +211,7 @@
+           ...(typeof item.actorId === 'string' ? { actorId: item.actorId } : {}),
+           ...(Number.isSafeInteger(item.decidedAt) ? { decidedAt: item.decidedAt as number } : {}), timeline }]
+       }).sort((a, b) => b.createdAt - a.createdAt).slice(0, 500)
+-      return { available: true, observedAt, items }
++      return { available: true, observedAt, items, ...(lastCallback ? { lastCallback } : {}) }
+     } catch { return { available: true, observedAt, items: [] } }
+   }
+   /** Reads one allowlisted manifest for the exact device snapshot selected by the operator. */
+diff --git a/src/client/approvals.tsx b/src/client/approvals.tsx
+--- a/src/client/approvals.tsx
++++ b/src/client/approvals.tsx
+@@ -20,6 +20,11 @@
+       <Button variant="outline" size="sm" onClick={() => { void reload() }}>{t('refresh')}</Button>
+     </div>
+     <Hint>{t('approvalPageIntro')}</Hint>
++    {data?.lastCallback && <Hint>{t('approvalLastCallback', {
++      outcome: data.lastCallback.outcome, reason: data.lastCallback.reason,
++      requestId: data.lastCallback.requestId ?? 'unknown',
++      time: when(new Date(data.lastCallback.at).toISOString(), t('lang')),
++    })}</Hint>}
+     <LoadState error={error} loading={!data && !error} />
+     {data && !data.available && <p className="dt-hint">{t('approvalHubUnavailable')}</p>}
+     {data?.available && <Section title={t('approvalListTitle')} count={t('approvalPendingCount', { count: pending })}>
+diff --git a/src/client/locales.ts b/src/client/locales.ts
+--- a/src/client/locales.ts
++++ b/src/client/locales.ts
+@@ -119,6 +119,7 @@
+   'tab.devices': ['执行设备', 'Execution devices'],
+   'tab.approvals': ['MCP 审批', 'MCP approvals'],
+   approvalPageIntro: ['查看 MCP 操作审批状态与审计时间线。批准和拒绝只能通过审批白名单中的飞书卡片完成。', 'Review MCP approval status and audit history. Decisions are made only through Feishu cards by allowlisted approvers.'],
++  approvalLastCallback: ['最近回调：{outcome} · {reason} · 请求 {requestId} · {time}', 'Last callback: {outcome} · {reason} · request {requestId} · {time}'],
+   approvalHubUnavailable: ['审批记录暂不可用。请检查 dsh-remote-exec Hub 与飞书长连接配置。', 'Approval history is unavailable. Check the dsh-remote-exec Hub and Feishu long-connection configuration.'],

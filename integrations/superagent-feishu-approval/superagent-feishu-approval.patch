@@ -1,0 +1,302 @@
+diff --git a/src/app/runtime.ts b/src/app/runtime.ts
+--- a/src/app/runtime.ts
++++ b/src/app/runtime.ts
+@@ -21,6 +21,7 @@
+ import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
+ import type { SetupProblem } from '../setup.ts'
+ import type { ExecutionCapabilityManifestView, ExecutionCapabilitySummary, ExecutionDevicesView, ExecutionDeviceStatus } from './execution-devices.ts'
++import type { McpApprovalItemView, McpApprovalsView } from './mcp-approvals.ts'
+ import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+ import { ticketCard } from './cards.ts'
+ import { MasterAssessor } from './assessment.ts'
+@@ -153,6 +154,48 @@
+       })
+       return { available: true, complete, observedAt, items }
+     } catch { return { available: true, complete: false, observedAt, items: [] } }
++  }
++  /** Read a bounded, redacted view of MCP approval state from the optional remote execution Hub. */
++  mcpApprovals(): McpApprovalsView {
++    const observedAt = new Date().toISOString()
++    const context = this.hostContext as unknown as {
++      remoteExecHub?: { listMcpApprovals?: () => unknown }
++      get?: (name: string) => unknown
++    }
++    const service = context.remoteExecHub ?? context.get?.('remoteExecHub') as typeof context.remoteExecHub
++    const read = service?.listMcpApprovals
++    if (typeof read !== 'function') return { available: false, observedAt, items: [] }
++    try {
++      const raw = read.call(service)
++      if (!Array.isArray(raw)) return { available: true, observedAt, items: [] }
++      const states = ['pending', 'approved', 'denied', 'expired', 'delivery_failed', 'invalidated']
++      const eventTypes = ['created', 'approved', 'denied', 'expired', 'delivery_failed', 'invalidated']
++      const items: McpApprovalItemView[] = raw.flatMap(value => {
++        if (!value || typeof value !== 'object') return []
++        const item = value as Record<string, unknown>
++        if (typeof item.requestId !== 'string' || typeof item.invocationId !== 'string'
++          || typeof item.deviceId !== 'string' || typeof item.taskId !== 'string'
++          || typeof item.serverId !== 'string' || typeof item.toolName !== 'string'
++          || !Number.isSafeInteger(item.authorizationRevision)
++          || !Number.isSafeInteger(item.createdAt) || !Number.isSafeInteger(item.expiresAt)
++          || !states.includes(String(item.state))) return []
++        const timeline = Array.isArray(item.timeline) ? item.timeline.slice(-100).flatMap(event => {
++          if (!event || typeof event !== 'object') return []
++          const row = event as Record<string, unknown>
++          if (typeof row.type !== 'string' || !eventTypes.includes(row.type) || !Number.isSafeInteger(row.at)) return []
++          return [{ type: row.type as McpApprovalItemView['timeline'][number]['type'], at: row.at as number,
++            ...(typeof row.actorId === 'string' ? { actorId: row.actorId } : {}),
++            ...(typeof row.reason === 'string' ? { reason: row.reason.slice(0, 300) } : {}) }]
++        }) : []
++        return [{ requestId: item.requestId, invocationId: item.invocationId, deviceId: item.deviceId,
++          taskId: item.taskId, serverId: item.serverId, toolName: item.toolName,
++          authorizationRevision: item.authorizationRevision as number, createdAt: item.createdAt as number,
++          expiresAt: item.expiresAt as number, state: item.state as McpApprovalItemView['state'],
++          ...(typeof item.actorId === 'string' ? { actorId: item.actorId } : {}),
++          ...(Number.isSafeInteger(item.decidedAt) ? { decidedAt: item.decidedAt as number } : {}), timeline }]
++      }).sort((a, b) => b.createdAt - a.createdAt).slice(0, 500)
++      return { available: true, observedAt, items }
++    } catch { return { available: true, observedAt, items: [] } }
+   }
+   /** Reads one allowlisted manifest for the exact device snapshot selected by the operator. */
+   async executionCapabilityManifest(deviceId: string, provider: string, capability: string, snapshotId: string): Promise<ExecutionCapabilityManifestView> {
+@@ -361,6 +404,7 @@
+     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
+     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
+       executionDevices: () => runtime.executionDevices(),
++      mcpApprovals: () => runtime.mcpApprovals(),
+       executionCapabilityManifest: (deviceId, provider, capability, snapshotId) =>
+         runtime.executionCapabilityManifest(deviceId, provider, capability, snapshotId),
+       get deployment() { return setup.deployment },
+diff --git a/src/app/http.ts b/src/app/http.ts
+--- a/src/app/http.ts
++++ b/src/app/http.ts
+@@ -22,6 +22,7 @@
+ import type { LinkTarget, ViewHost } from './views/records.ts'
+ import type { Variable } from './execution-environment.ts'
+ import type { ExecutionCapabilityManifestView, ExecutionDevicesView } from './execution-devices.ts'
++import type { McpApprovalsView } from './mcp-approvals.ts'
+ import { policyHistory } from './settings-history.ts'
+ import { overview } from './views/overview.ts'
+ import { settingsView } from './views/settings.ts'
+@@ -41,6 +42,7 @@
+   readonly executor: Pick<DshExecutor, 'activeCount'>
+   readonly health: Record<string, Health>
+   readonly executionDevices: () => ExecutionDevicesView
++  readonly mcpApprovals: () => McpApprovalsView
+   readonly executionCapabilityManifest: (deviceId: string, provider: string, capability: string, snapshotId: string) => Promise<ExecutionCapabilityManifestView>
+   readonly machine: Machine
+   readonly masterId: string
+@@ -158,6 +160,7 @@
+   return {
+     'GET state': () => stateView(runtime),
+     'GET devices': () => runtime.executionDevices(),
++    'GET mcp-approvals': () => runtime.mcpApprovals(),
+     'GET devices/:id/capabilities/:provider/:capability': ({ params, query }) => {
+       if (!query.snapshotId) throw new RouteError(400, 'Capability snapshot is required')
+       return runtime.executionCapabilityManifest(params.id, params.provider, params.capability, query.snapshotId)
+diff --git a/src/app/api.ts b/src/app/api.ts
+--- a/src/app/api.ts
++++ b/src/app/api.ts
+@@ -3,6 +3,7 @@
+ import type { PromptConfig, Prompts } from './prompts.ts'
+ import type { PromptsView, StateView, TicketPageView } from './http.ts'
+ import type { ExecutionCapabilityManifestView, ExecutionDevicesView } from './execution-devices.ts'
++import type { McpApprovalsView } from './mcp-approvals.ts'
+ import type { HistoryView } from './settings-history.ts'
+ import type { OverviewView } from './views/overview.ts'
+ import type { SettingsView } from './views/settings.ts'
+@@ -21,6 +22,7 @@
+ export interface Api {
+   'GET state': { response: StateView }
+   'GET devices': { response: ExecutionDevicesView }
++  'GET mcp-approvals': { response: McpApprovalsView }
+   'GET devices/:id/capabilities/:provider/:capability': { query: { snapshotId: string }; response: ExecutionCapabilityManifestView }
+   'GET overview': { response: OverviewView }
+   'GET search': { query: { q: string }; response: SearchView }
+diff --git a/src/app/mcp-approvals.ts b/src/app/mcp-approvals.ts
+new file mode 100644
+--- /dev/null
++++ b/src/app/mcp-approvals.ts
+@@ -0,0 +1,29 @@
++/** Redacted MCP approval history exposed to the loopback-only management panel. */
++export interface McpApprovalEventView {
++  readonly type: 'created' | 'approved' | 'denied' | 'expired' | 'delivery_failed' | 'invalidated'
++  readonly at: number
++  readonly actorId?: string
++  readonly reason?: string
++}
++
++export interface McpApprovalItemView {
++  readonly requestId: string
++  readonly invocationId: string
++  readonly deviceId: string
++  readonly taskId: string
++  readonly serverId: string
++  readonly toolName: string
++  readonly authorizationRevision: number
++  readonly createdAt: number
++  readonly expiresAt: number
++  readonly state: 'pending' | 'approved' | 'denied' | 'expired' | 'delivery_failed' | 'invalidated'
++  readonly actorId?: string
++  readonly decidedAt?: number
++  readonly timeline: readonly McpApprovalEventView[]
++}
++
++export interface McpApprovalsView {
++  readonly available: boolean
++  readonly observedAt: string
++  readonly items: readonly McpApprovalItemView[]
++}
+diff --git a/src/client/api.ts b/src/client/api.ts
+--- a/src/client/api.ts
++++ b/src/client/api.ts
+@@ -124,6 +124,7 @@
+ export type SourceStatusRow = ApiResponse<'GET sources'>[number]
+ export type TicketRow = ApiResponse<'GET tickets'>['items'][number]
+ export type CapabilityManifestView = ApiResponse<'GET devices/:id/capabilities/:provider/:capability'>
++export type McpApprovalsView = ApiResponse<'GET mcp-approvals'>
+ export type TicketPageView = ApiResponse<'GET tickets/:id'>
+ export type ThreadRow = ApiResponse<'GET threads'>['items'][number]
+ export type ThreadPageView = ApiResponse<'GET threads/:key'>
+diff --git a/src/client/approvals.tsx b/src/client/approvals.tsx
+new file mode 100644
+--- /dev/null
++++ b/src/client/approvals.tsx
+@@ -0,0 +1,50 @@
++/** Read-only MCP approval inbox and lifecycle history. Decisions remain in the allowlisted Feishu card. */
++import { Button, Tag } from './controls.tsx'
++import { usePoll } from './api.ts'
++import { usePanel } from './provider.tsx'
++import { Hint, LoadState, Section } from './widgets.tsx'
++import { when } from './text.ts'
++
++const tone = (state: string) => state === 'approved' ? 'success' as const
++  : state === 'pending' ? 'warning' as const
++    : state === 'denied' || state === 'delivery_failed' ? 'danger' as const : 'quiet' as const
++
++export function McpApprovalsPage() {
++  const { t, call } = usePanel()
++  const { data, error, reload } = usePoll(() => call('GET mcp-approvals'), [call], 3000)
++  const items = data?.items ?? []
++  const pending = items.filter(item => item.state === 'pending').length
++  return <>
++    <div className="dt-status-head">
++      <h2 className="dt-status-title">{t('tab.approvals')}</h2>
++      <Button variant="outline" size="sm" onClick={() => { void reload() }}>{t('refresh')}</Button>
++    </div>
++    <Hint>{t('approvalPageIntro')}</Hint>
++    <LoadState error={error} loading={!data && !error} />
++    {data && !data.available && <p className="dt-hint">{t('approvalHubUnavailable')}</p>}
++    {data?.available && <Section title={t('approvalListTitle')} count={t('approvalPendingCount', { count: pending })}>
++      {items.length === 0 ? <p className="dt-hint">{t('approvalEmpty')}</p> : <ul className="dt-list">
++        {items.map(item => <li className="dt-row" key={item.requestId}>
++          <div className="dt-row-main">
++            <div className="dt-row-title"><strong className="dt-mono">{item.toolName}</strong> <Tag tone={tone(item.state)}>{t(`approvalState.${item.state}`)}</Tag></div>
++            <div className="dt-row-meta">
++              <span>{t('approvalDevice', { device: item.deviceId })}</span>
++              <span>{t('approvalServer', { server: item.serverId })}</span>
++              <span>{t('approvalTask', { task: item.taskId })}</span>
++              <span>{t('approvalCreated', { time: when(new Date(item.createdAt).toISOString(), t('lang')) })}</span>
++              <span>{t('approvalExpires', { time: when(new Date(item.expiresAt).toISOString(), t('lang')) })}</span>
++              {item.actorId && <span>{t('approvalActor', { actor: item.actorId })}</span>}
++            </div>
++            {item.timeline.length > 0 && <ol className="dt-event-list">
++              {item.timeline.map((event, index) => <li className="dt-event" key={`${event.at}-${index}`}>
++                <span>{t(`approvalEvent.${event.type}`)}</span><time dateTime={new Date(event.at).toISOString()}>
++                  {when(new Date(event.at).toISOString(), t('lang'))}</time>
++                {event.actorId && <span>{event.actorId}</span>}
++              </li>)}
++            </ol>}
++          </div>
++        </li>)}
++      </ul>}
++    </Section>}
++  </>
++}
+diff --git a/src/client/route.ts b/src/client/route.ts
+--- a/src/client/route.ts
++++ b/src/client/route.ts
+@@ -4,11 +4,11 @@
+ import { DECISION_FILTERS, type DecisionFilter } from './api.ts'
+ import type { T } from './text.ts'
+-
++
+-export const TABS = ['overview', 'source', 'trigger', 'eval', 'execution', 'devices', 'settings'] as const
++export const TABS = ['overview', 'source', 'trigger', 'eval', 'execution', 'devices', 'approvals', 'settings'] as const
+ export type Tab = typeof TABS[number]
+ export const SETTINGS_GROUPS = ['source', 'eval', 'execution', 'prompts', 'deployment'] as const
+ export type SettingsGroup = typeof SETTINGS_GROUPS[number]
+-export type Route = { page: 'overview' | 'source' | 'devices'; id?: undefined; query?: undefined }
++export type Route = { page: 'overview' | 'source' | 'devices' | 'approvals'; id?: undefined; query?: undefined }
+   | { page: 'trigger'; id?: undefined; query?: { filter?: ThreadFilter } }
+   | { page: 'trigger'; id: string; query?: { trigger?: string } }
+   | { page: 'eval'; id?: undefined; query?: { filter?: DecisionFilter; window?: '24h' } }
+@@ -34,7 +34,7 @@
+   const text = (name: string) => typeof query?.[name] === 'string' ? query[name] as string : undefined
+   const record = typeof id === 'string' && id ? id : undefined
+   switch (page) {
+-    case 'overview': case 'source': case 'devices': return { page }
++    case 'overview': case 'source': case 'devices': case 'approvals': return { page }
+     case 'trigger': return record ? { page, id: record, query: compact({ trigger: text('trigger') }) }
+       : { page, query: compact({ filter: pick(THREAD_FILTERS, query?.filter) }) }
+     case 'eval': return { page, query: compact({ filter: pick(DECISION_FILTERS, query?.filter),
+diff --git a/src/client/app.tsx b/src/client/app.tsx
+--- a/src/client/app.tsx
++++ b/src/client/app.tsx
+@@ -5,6 +5,7 @@
+ import type { DeploymentForm } from './deployment.tsx'
+ import { EvalStatus } from './eval.tsx'
+ import { ExecutionDevicesPage } from './devices.tsx'
++import { McpApprovalsPage } from './approvals.tsx'
+ import { ExecutionStatus } from './execution.tsx'
+ import { ticketMark } from './marks.ts'
+ import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './locales.ts'
+@@ -156,6 +157,7 @@
+       case 'execution': return route.id !== undefined ? <TicketPage key={route.id} id={route.id} />
+         : state ? <ExecutionStatus filter={route.query?.filter ?? 'open'} state={state} reload={reload} /> : waiting
+       case 'devices': return <ExecutionDevicesPage />
++      case 'approvals': return <McpApprovalsPage />
+       case 'settings': return state ? <SettingsPage key={state.masterId} group={route.query.group} query={route.query} state={state}
+         deploymentForm={deploymentForm} /> : waiting
+     }
+diff --git a/src/client/locales.ts b/src/client/locales.ts
+--- a/src/client/locales.ts
++++ b/src/client/locales.ts
+@@ -117,6 +117,30 @@
+   'tab.eval': ['评估', 'Eval'],
+   'tab.execution': ['执行', 'Execution'],
+   'tab.devices': ['执行设备', 'Execution devices'],
++  'tab.approvals': ['MCP 审批', 'MCP approvals'],
++  approvalPageIntro: ['查看 MCP 操作审批状态与审计时间线。批准和拒绝只能通过审批白名单中的飞书卡片完成。', 'Review MCP approval status and audit history. Decisions are made only through Feishu cards by allowlisted approvers.'],
++  approvalHubUnavailable: ['审批记录暂不可用。请检查 dsh-remote-exec Hub 与飞书长连接配置。', 'Approval history is unavailable. Check the dsh-remote-exec Hub and Feishu long-connection configuration.'],
++  approvalListTitle: ['审批请求', 'Approval requests'],
++  approvalPendingCount: ['{count} 项待处理', '{count} pending'],
++  approvalEmpty: ['暂无审批记录。', 'No approval requests yet.'],
++  approvalDevice: ['设备 {device}', 'Device {device}'],
++  approvalServer: ['Server {server}', 'Server {server}'],
++  approvalTask: ['任务 {task}', 'Task {task}'],
++  approvalCreated: ['创建于 {time}', 'Created {time}'],
++  approvalExpires: ['有效至 {time}', 'Expires {time}'],
++  approvalActor: ['处理人 {actor}', 'Decided by {actor}'],
++  'approvalState.pending': ['待处理', 'Pending'],
++  'approvalState.approved': ['已批准', 'Approved'],
++  'approvalState.denied': ['已拒绝', 'Denied'],
++  'approvalState.expired': ['已过期', 'Expired'],
++  'approvalState.delivery_failed': ['卡片投递失败', 'Card delivery failed'],
++  'approvalState.invalidated': ['已失效', 'Invalidated'],
++  'approvalEvent.created': ['已创建', 'Created'],
++  'approvalEvent.approved': ['已批准', 'Approved'],
++  'approvalEvent.denied': ['已拒绝', 'Denied'],
++  'approvalEvent.expired': ['已过期', 'Expired'],
++  'approvalEvent.delivery_failed': ['卡片投递失败', 'Card delivery failed'],
++  'approvalEvent.invalidated': ['已失效', 'Invalidated'],
+   refresh: ['刷新', 'Refresh'],
+   devicesIntro: ['查看执行设备连接、心跳和 Shell 执行资格。状态每 5 秒刷新。', 'View execution device connections, heartbeats, and Shell eligibility. Status refreshes every 5 seconds.'],
+   devicesSummary: ['共 {total} 台 · {online} 台在线 · {eligible} 台可执行', '{total} total · {online} online · {eligible} eligible'],
+diff --git a/tests/fixtures/panel-server.ts b/tests/fixtures/panel-server.ts
+--- a/tests/fixtures/panel-server.ts
++++ b/tests/fixtures/panel-server.ts
+@@ -293,3 +293,4 @@
+   'GET state': { answer: stateView },
+   'GET devices': { answer: () => ({ available: false, complete: false, observedAt: new Date().toISOString(), items: [] }) },
++  'GET mcp-approvals': { answer: () => ({ available: false, observedAt: new Date().toISOString(), items: [] }) },
+   'GET devices/:id/capabilities/:provider/:capability': { query: ['snapshotId'], answer: ({ params, query }) => ({ provider: params.provider, capability: params.capability, version: '1.0', snapshotId: query.snapshotId ?? '', status: 'ready', operations: [], updatedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() }) },

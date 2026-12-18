@@ -30,6 +30,8 @@ import {
 } from './execution-policy.ts'
 import type { RemoteHub } from './hub.ts'
 import { RemoteShellExecutor } from './shell-remote.ts'
+import { McpApprovalError } from './mcp-approval.ts'
+import { FeishuMcpApprovalGateway } from './mcp-approval-feishu.ts'
 
 export const Config: ReturnType<typeof z.object> = z.object({
   cwd: z.string().default('/').description('默认工作目录；每次执行的 workdir 可覆盖它。'),
@@ -41,6 +43,10 @@ export const Config: ReturnType<typeof z.object> = z.object({
   graceMs: z.number().default(3_000).description('SIGTERM 到 SIGKILL 的宽限期，毫秒。'),
   auditDirectory: z.string().default('').description('远程执行 JSONL 审计目录；留空时只写宿主服务日志。'),
   auditRetentionDays: z.number().default(30).description('本机 JSONL 审计保留天数，范围 1 到 3650。'),
+  feishuApprovalCli: z.string().default('').description('Feishu bot-only lark-cli 路径；留空时 MCP 人工审批失败关闭。'),
+  feishuApprovalChatId: z.string().default('').description('审批卡片投递群的 chat_id（oc_...）。'),
+  feishuApprovalApprovers: z.array(z.string()).default([]).description('唯一可决定 MCP 审批的 Feishu open_id 白名单（ou_...）。'),
+  feishuApprovalTtlMs: z.number().default(300_000).description('Feishu MCP 审批有效期，毫秒，范围 1000 至 1800000。'),
 })
 
 export type ConfigType = {
@@ -53,6 +59,10 @@ export type ConfigType = {
   graceMs: number
   auditDirectory: string
   auditRetentionDays: number
+  feishuApprovalCli?: string
+  feishuApprovalChatId?: string
+  feishuApprovalApprovers?: string[]
+  feishuApprovalTtlMs?: number
 }
 
 export const name = 'dsh-remote-exec-shell'
@@ -68,11 +78,33 @@ export const inject: string[] = ['remoteExecHub', 'agents', 'approval']
 export function apply(ctx: Context, config: ConfigType): void {
   // 服务值是 RemoteExecHub 实例，底层连接在其 hub 字段上。
   // 用属性访问而非 ctx.get：cordis 的 Proxy 只在属性读取时按 inject 解析服务。
-  const service = (ctx as unknown as { remoteExecHub?: { hub?: RemoteHub } }).remoteExecHub
+  const service = (ctx as unknown as { remoteExecHub?: {
+    hub?: RemoteHub
+    setMcpApprovalReader?: (reader: (() => unknown[]) | undefined) => void
+  } }).remoteExecHub
   const hub = service?.hub
   if (hub === undefined) throw new Error('dsh-remote-exec: 缺少 remoteExecHub，请先加载 dsh-remote-exec/hub')
   const remoteHub = hub
   const auditJournal = new AuditJournal(config.auditDirectory, config.auditRetentionDays)
+  const feishuApprovalReady = Boolean(config.feishuApprovalCli && config.feishuApprovalChatId
+    && config.feishuApprovalApprovers?.length)
+  const feishuApproval = feishuApprovalReady ? new FeishuMcpApprovalGateway({
+    cli: config.feishuApprovalCli!, chatId: config.feishuApprovalChatId!,
+    approvers: config.feishuApprovalApprovers!, ttlMs: config.feishuApprovalTtlMs ?? 300_000,
+    logger: ctx.logger,
+  }) : undefined
+  if (feishuApproval) {
+    service?.setMcpApprovalReader?.(() => feishuApproval.listApprovals())
+    ctx.effect(() => {
+      void feishuApproval.start().catch(error => {
+        ctx.logger?.error?.('dsh-remote-exec: Feishu MCP approval failed to start', error)
+      })
+      return async () => {
+        service?.setMcpApprovalReader?.(undefined)
+        await feishuApproval.stop()
+      }
+    }, 'Feishu MCP approval WebSocket consumer')
+  }
   remoteHub.setEnvironmentApprovalProvider(async (request, mode, revision) => {
     if (request.sessionId === undefined) return undefined
     const agent = ctx.agents.get(SessionId(request.sessionId))
@@ -87,6 +119,11 @@ export function apply(ctx: Context, config: ConfigType): void {
       } catch (error) {
         ctx.logger?.debug?.('dsh-remote-exec: DSH Auto Review is unavailable; escalating to user approval', String(error))
       }
+    }
+    if (feishuApproval) {
+      const authorization = await feishuApproval.requestEnvironment(request, mode, revision)
+      if (remoteHub.authorizationSnapshot().revision !== revision) return undefined
+      return authorization
     }
     let outcome: Awaited<ReturnType<typeof ctx.approval.request>>
     try {
@@ -105,11 +142,15 @@ export function apply(ctx: Context, config: ConfigType): void {
       version: 1, revision, decision: 'allowed-once', policy: mode,
       reference: `user approval: ${request.provider}/${request.capability}/${request.operation}`,
     }
-  })
-  remoteHub.setMcpApprovalProvider(async (request, mode, revision) => {
-    if (request.sessionId === undefined) return undefined
+  }, feishuApproval ? 10 : 0)
+  if (feishuApproval) remoteHub.setMcpApprovalProvider(async (request, mode, revision) => {
+    if (request.sessionId === undefined) {
+      throw new McpApprovalError('approval_unavailable', 'MCP approval has no Worker session binding')
+    }
     const agent = ctx.agents.get(SessionId(request.sessionId))
-    if (agent === undefined) return undefined
+    if (agent === undefined) {
+      throw new McpApprovalError('approval_unavailable', 'MCP approval Worker session is no longer active')
+    }
     if (mode === 'delegate') {
       try {
         const presets = ctx.get('permissionPresets') as { current(session: object): string } | undefined
@@ -121,23 +162,12 @@ export function apply(ctx: Context, config: ConfigType): void {
         ctx.logger?.debug?.('dsh-remote-exec: MCP Auto Review is unavailable; escalating to user approval', String(error))
       }
     }
-    let outcome: Awaited<ReturnType<typeof ctx.approval.request>>
-    try {
-      outcome = await ctx.approval.request({
-        agent,
-        toolName: 'mcp.tool_call',
-        reason: `Remote MCP tool requires ${mode} approval.\nDevice: ${request.deviceId}\nTask: ${request.taskId}\nServer: ${request.serverId}\nTool: ${request.toolName}`,
-        ...request.signal === undefined ? {} : { signal: request.signal },
-      })
-    } catch (error) {
-      ctx.logger?.info?.('dsh-remote-exec: MCP tool approval failed', error instanceof Error ? error.message : String(error))
-      return undefined
+    if (!feishuApproval) throw new McpApprovalError('approval_unavailable', 'Feishu MCP approval is not configured')
+    const authorization = await feishuApproval.request(request, mode, revision)
+    if (remoteHub.authorizationSnapshot().revision !== revision) {
+      throw new McpApprovalError('approval_stale', 'Authorization changed while MCP approval was pending')
     }
-    if (outcome !== 'allowed-once' || remoteHub.authorizationSnapshot().revision !== revision) return undefined
-    return {
-      version: 1, revision, decision: 'allowed-once', policy: mode,
-      reference: `user approval: ${request.serverId}/${request.toolName}`,
-    }
+    return authorization
   })
 
   // Superagent already owns the canonical repository binding. Read it through
